@@ -1,0 +1,307 @@
+terraform {
+  required_version = ">= 1.2"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.0"
+    }
+
+  }
+}
+
+variable "environment" {
+  description = "Environment to run in"
+  type        = string
+
+  validation {
+    condition     = contains(["production", "sandbox", "test"], var.environment)
+    error_message = "Must be either \"production\", \"sandbox\" or \"test\"."
+  }
+}
+
+variable "allowed_origins" {
+  description = "Allowed origin for files"
+  type        = list(string)
+}
+
+variable "public_files_bucket_name" {
+  description = "Override the public files bucket name"
+  type        = string
+  default     = null
+}
+
+variable "malware_protection_enabled" {
+  description = "Enable tag-based access control for GuardDuty Malware Protection scan results on the files and public files buckets"
+  type        = bool
+  default     = false
+}
+
+variable "malware_protection_role_arn" {
+  description = "GuardDuty Malware Protection role allowed to manage the scan status tag"
+  type        = string
+  default     = null
+}
+
+locals {
+  name_prefix         = (var.environment == "production" ? "polar" : "polar-${var.environment}")
+  full_name_prefix    = "polar-${var.environment}"
+  public_files_bucket = coalesce(var.public_files_bucket_name, "${local.name_prefix}-public-files")
+
+  malware_scan_protected_buckets = var.malware_protection_enabled ? {
+    files        = aws_s3_bucket.files.arn
+    public_files = aws_s3_bucket.public_files.arn
+  } : {}
+
+  malware_scan_tbac_statements = {
+    for key, bucket_arn in local.malware_scan_protected_buckets :
+    key => [
+      {
+        Sid       = "DenyReadThreatsFound"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:GetObject"
+        Resource  = "${bucket_arn}/*"
+        Condition = {
+          StringEquals = {
+            "s3:ExistingObjectTag/GuardDutyMalwareScanStatus" = "THREATS_FOUND"
+          }
+          ArnNotLike = {
+            "aws:PrincipalArn" = var.malware_protection_role_arn
+          }
+        }
+      },
+      {
+        Sid       = "DenyScanStatusTagTampering"
+        Effect    = "Deny"
+        Principal = "*"
+        Action = [
+          "s3:PutObject",
+          "s3:PutObjectTagging",
+        ]
+        Resource = "${bucket_arn}/*"
+        Condition = {
+          "ForAnyValue:StringEquals" = {
+            "s3:RequestObjectTagKeys" = "GuardDutyMalwareScanStatus"
+          }
+          ArnNotLike = {
+            "aws:PrincipalArn" = var.malware_protection_role_arn
+          }
+        }
+      },
+      {
+        Sid       = "DenyScanStatusTagDeletion"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:DeleteObjectTagging"
+        Resource  = "${bucket_arn}/*"
+        Condition = {
+          ArnNotLike = {
+            "aws:PrincipalArn" = var.malware_protection_role_arn
+          }
+        }
+      },
+    ]
+  }
+}
+
+
+# resource "aws_s3_bucket" "backups" {
+#   bucket = "polar-sh-backups"
+# }
+#
+# resource "aws_s3_bucket_lifecycle_configuration" "backups_lifecycle" {
+#   bucket = aws_s3_bucket.backups.id
+#
+#   rule {
+#     id     = "14-days-expiration-rule"
+#     status = "Enabled"
+#     filter {}
+#     expiration {
+#       days = 14
+#     }
+#   }
+# }
+
+resource "aws_s3_bucket" "customer_invoices" {
+  bucket = "${local.name_prefix}-customer-invoices"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "customer_invoices" {
+  bucket = aws_s3_bucket.customer_invoices.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket" "customer_receipts" {
+  bucket = "${local.name_prefix}-customer-receipts"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "customer_receipts" {
+  bucket = aws_s3_bucket.customer_receipts.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket" "payout_invoices" {
+  bucket = "${local.name_prefix}-payout-invoices"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "payout_invoices" {
+  bucket = aws_s3_bucket.payout_invoices.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket" "files" {
+  bucket = "${local.full_name_prefix}-files"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "files" {
+  bucket = aws_s3_bucket.files.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_cors_configuration" "files" {
+  bucket = aws_s3_bucket.files.id
+
+  cors_rule {
+    allowed_headers = ["*"]
+    allowed_methods = ["PUT", "HEAD"]
+    allowed_origins = var.allowed_origins
+    expose_headers  = ["ETag"]
+  }
+}
+
+resource "aws_s3_bucket_policy" "files" {
+  count = var.malware_protection_enabled ? 1 : 0
+
+  bucket = aws_s3_bucket.files.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = local.malware_scan_tbac_statements["files"]
+  })
+}
+
+resource "aws_s3_bucket" "public_assets" {
+  bucket = "${local.name_prefix}-public-assets"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "public_assets" {
+  bucket = aws_s3_bucket.public_assets.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "public_assets" {
+  bucket                  = aws_s3_bucket.public_assets.id
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "public_assets" {
+  bucket = aws_s3_bucket.public_assets.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "PublicReadGetObject"
+        Effect    = "Allow"
+        Principal = "*"
+        Action    = "s3:GetObject"
+        Resource  = "${aws_s3_bucket.public_assets.arn}/*"
+      }
+    ]
+  })
+  depends_on = [aws_s3_bucket_public_access_block.public_assets]
+}
+
+resource "aws_s3_bucket" "public_files" {
+  bucket = local.public_files_bucket
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "public_files" {
+  bucket = aws_s3_bucket.public_files.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "public_files" {
+  bucket                  = aws_s3_bucket.public_files.id
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "public_files" {
+  bucket = aws_s3_bucket.public_files.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [
+        {
+          Sid       = "PublicReadGetObject"
+          Effect    = "Allow"
+          Principal = "*"
+          Action    = "s3:GetObject"
+          Resource  = "${aws_s3_bucket.public_files.arn}/*"
+        }
+      ],
+      lookup(local.malware_scan_tbac_statements, "public_files", []),
+    )
+  })
+  depends_on = [aws_s3_bucket_public_access_block.public_files]
+}
+
+resource "aws_s3_bucket_cors_configuration" "public_files" {
+  bucket = aws_s3_bucket.public_files.id
+
+  cors_rule {
+    allowed_headers = ["*"]
+    allowed_methods = ["GET", "PUT", "HEAD"]
+    allowed_origins = var.allowed_origins
+    expose_headers  = ["ETag"]
+  }
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "${local.full_name_prefix}-logs"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
+  bucket = aws_s3_bucket.logs.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}

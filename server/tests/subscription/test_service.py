@@ -1,0 +1,8235 @@
+import uuid
+from collections import namedtuple
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import ANY, AsyncMock, MagicMock, call
+
+import freezegun
+import pytest
+import pytest_asyncio
+import stripe as stripe_lib
+from freezegun import freeze_time
+from pytest_mock import MockerFixture
+from sqlalchemy.util.typing import TypeAlias
+
+from polar.auth.models import AuthSubject
+from polar.billing_entry.repository import BillingEntryRepository
+from polar.checkout.eventstream import CheckoutEvent
+from polar.customer_seat.repository import CustomerSeatRepository
+from polar.email.schemas import SubscriptionRevokedEmail
+from polar.enums import (
+    PaymentProcessor,
+    SubscriptionProrationBehavior,
+    SubscriptionRecurringInterval,
+    TaxBehavior,
+)
+from polar.event.repository import EventRepository
+from polar.event.system import SystemEvent
+from polar.exceptions import (
+    BadRequest,
+    PolarRequestValidationError,
+    ResourceUnavailable,
+)
+from polar.kit.currency import PresentmentCurrency
+from polar.kit.pagination import PaginationParams
+from polar.kit.trial import TrialInterval
+from polar.kit.utils import utc_now
+from polar.locker import Locker
+from polar.meter.aggregation import AggregationFunction, PropertyAggregation
+from polar.meter.filter import Filter, FilterConjunction
+from polar.models import (
+    Benefit,
+    BillingEntry,
+    Customer,
+    Discount,
+    Meter,
+    Organization,
+    PaymentMethod,
+    Product,
+    ProductPrice,
+    Subscription,
+    User,
+    UserOrganization,
+)
+from polar.models.billing_entry import BillingEntryDirection, BillingEntryType
+from polar.models.checkout import CheckoutStatus
+from polar.models.customer import CustomerType
+from polar.models.customer_seat import SeatStatus
+from polar.models.discount import DiscountDuration, DiscountType
+from polar.models.order import OrderBillingReasonInternal, OrderStatus
+from polar.models.organization import OrganizationStatus
+from polar.models.product_price import ProductPriceAmountType, ProductPriceSeatUnit
+from polar.models.subscription import SubscriptionStatus
+from polar.models.webhook_endpoint import WebhookEventType
+from polar.order.repository import OrderRepository
+from polar.order.service import PaymentFailed, PaymentFailedReason
+from polar.order.service import order as order_service
+from polar.postgres import AsyncSession
+from polar.product.guard import (
+    MeteredPrice,
+    is_fixed_price,
+    is_metered_price,
+    is_seat_price,
+    is_static_price,
+)
+from polar.product.price_set import PriceSet
+from polar.subscription.repository import SubscriptionUpdateRepository
+from polar.subscription.schemas import (
+    SubscriptionCreateCustomer,
+    SubscriptionCreateExternalCustomer,
+    SubscriptionUpdateBase,
+    SubscriptionUpdateBillingPeriod,
+    SubscriptionUpdateSeats,
+)
+from polar.subscription.service import (
+    AboveMaximumSeats,
+    AlreadyCanceledSubscription,
+    BelowMinimumSeats,
+    CannotPauseSubscription,
+    InactiveSubscription,
+    MissingCheckoutCustomer,
+    NoScheduledPause,
+    NotARecurringProduct,
+    NotASeatBasedSubscription,
+    NotPausedSubscription,
+    SeatsAlreadyAssigned,
+    SubscriptionUpdateContext,
+)
+from polar.subscription.service import subscription as subscription_service
+from polar.subscription.update import generate_subscription_update
+from tests.fixtures.auth import AuthSubjectFixture
+from tests.fixtures.database import SaveFixture
+from tests.fixtures.events import get_all_by_name
+from tests.fixtures.random_objects import (
+    create_active_subscription,
+    create_canceled_subscription,
+    create_checkout,
+    create_customer,
+    create_customer_seat,
+    create_discount,
+    create_event,
+    create_legacy_recurring_product_price,
+    create_meter,
+    create_order,
+    create_payment_method,
+    create_product,
+    create_product_fixed_and_seat,
+    create_subscription,
+    create_subscription_with_seats,
+    create_trialing_subscription,
+    set_product_benefits,
+)
+
+Hooks = namedtuple(
+    "Hooks", "updated activated canceled uncanceled revoked paused resumed"
+)
+HookNames = frozenset(Hooks._fields)
+
+
+def assert_hooks_called_once(subscription_hooks: Hooks, called: set[str]) -> None:
+    for hook in called:
+        getattr(subscription_hooks, hook).assert_called_once()
+
+    not_called = HookNames - called
+    for hook in not_called:
+        getattr(subscription_hooks, hook).assert_not_called()
+
+
+def reset_hooks(subscription_hooks: Hooks) -> None:
+    for hook in HookNames:
+        getattr(subscription_hooks, hook).reset_mock()
+
+
+async def assert_order_exists(
+    session: AsyncSession, subscription: Subscription
+) -> None:
+    order_repository = OrderRepository.from_session(session)
+    orders = await order_repository.get_all_by_subscription(subscription.id)
+    assert len(orders) > 0, (
+        "Expected at least one order to be created for the subscription"
+    )
+
+
+def assert_webhook_sent_once(
+    send_mock: MagicMock,
+    event_type: WebhookEventType,
+    organization: Organization,
+    subscription: Subscription,
+) -> None:
+    send_mock.assert_any_call(ANY, organization, event_type, subscription)
+    event_occurences = 0
+    for mock_calls in send_mock.call_args_list:
+        if mock_calls.args[1] == organization and mock_calls.args[2] == event_type:
+            event_occurences += 1
+    assert event_occurences == 1, (
+        f"Expected webhook {event_type} to be sent once, but was sent {event_occurences} times"
+    )
+
+
+def build_stripe_payment_intent(
+    *,
+    amount: int = 0,
+    status: str = "succeeded",
+    customer: str | None = "CUSTOMER_ID",
+    payment_method: str | None = "PAYMENT_METHOD_ID",
+) -> stripe_lib.PaymentIntent:
+    return stripe_lib.PaymentIntent.construct_from(
+        {
+            "id": "STRIPE_PAYMENT_INTENT_ID",
+            "amount": amount,
+            "status": status,
+            "customer": customer,
+            "payment_method": payment_method,
+        },
+        None,
+    )
+
+
+@pytest.fixture
+def subscription_hooks(mocker: MockerFixture) -> Hooks:
+    updated = mocker.patch.object(subscription_service, "_on_subscription_updated")
+    activated = mocker.patch.object(subscription_service, "_on_subscription_activated")
+    canceled = mocker.patch.object(subscription_service, "_on_subscription_canceled")
+    uncanceled = mocker.patch.object(
+        subscription_service, "_on_subscription_uncanceled"
+    )
+    revoked = mocker.patch.object(subscription_service, "_on_subscription_revoked")
+    paused = mocker.patch.object(subscription_service, "_on_subscription_paused")
+    resumed = mocker.patch.object(subscription_service, "_on_subscription_resumed")
+    return Hooks(
+        updated=updated,
+        activated=activated,
+        canceled=canceled,
+        uncanceled=uncanceled,
+        revoked=revoked,
+        paused=paused,
+        resumed=resumed,
+    )
+
+
+@pytest.fixture
+def publish_checkout_event_mock(mocker: MockerFixture) -> AsyncMock:
+    return mocker.patch("polar.subscription.service.publish_checkout_event")
+
+
+@pytest.fixture
+def enqueue_benefits_grants_mock(mocker: MockerFixture) -> MagicMock:
+    return mocker.patch.object(subscription_service, "enqueue_benefits_grants")
+
+
+@pytest.fixture
+def enqueue_job_mock(mocker: MockerFixture) -> MagicMock:
+    return mocker.patch("polar.subscription.service.enqueue_job")
+
+
+@pytest.fixture
+def enqueue_email_mock(mocker: MockerFixture) -> MagicMock:
+    return mocker.patch("polar.subscription.service.enqueue_email_template")
+
+
+@pytest.fixture
+def webhook_service_send_mock(mocker: MockerFixture) -> AsyncMock:
+    return mocker.patch("polar.subscription.service.webhook_service.send")
+
+
+@pytest.fixture
+def frozen_time() -> Generator[datetime, None]:
+    frozen_time = utc_now()
+    with freezegun.freeze_time(frozen_time):
+        yield frozen_time
+
+
+@pytest.mark.asyncio
+class TestCreate:
+    @pytest.mark.auth
+    async def test_product_does_not_exist(
+        self,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=uuid.uuid4(),
+            customer_id=uuid.uuid4(),
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "product_id")
+        assert errors[0]["msg"] == "Product does not exist."
+
+    @pytest.mark.auth
+    async def test_product_not_recurring(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_one_time: Product,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product_one_time.id,
+            customer_id=customer.id,
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "product_id")
+        assert errors[0]["msg"] == "Product is not a recurring product."
+
+    @pytest.mark.auth
+    async def test_product_not_free(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product: Product,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product.id,
+            customer_id=customer.id,
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "product_id")
+        assert (
+            errors[0]["msg"]
+            == "Product is not free. The customer should go through a checkout to create a paid subscription."
+        )
+
+    @pytest.mark.auth
+    async def test_customer_does_not_exist_by_id(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_price: Product,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product_recurring_free_price.id,
+            customer_id=uuid.uuid4(),
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "customer_id")
+        assert errors[0]["msg"] == "Customer does not exist."
+
+    @pytest.mark.auth
+    async def test_customer_does_not_exist_by_external_id(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_price: Product,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateExternalCustomer(
+            product_id=product_recurring_free_price.id,
+            external_customer_id="nonexistent",
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "external_customer_id")
+        assert errors[0]["msg"] == "Customer does not exist."
+
+    @pytest.mark.auth
+    async def test_valid_with_customer_id(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_price: Product,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product_recurring_free_price.id,
+            customer_id=customer.id,
+            metadata={"key": "value"},
+        )
+
+        subscription = await subscription_service.create(
+            session, subscription_create, auth_subject
+        )
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.product_id == product_recurring_free_price.id
+        assert subscription.customer_id == customer.id
+        assert subscription.prices == product_recurring_free_price.prices
+        assert subscription.amount == 0
+        assert subscription.currency == "usd"
+        assert subscription.recurring_interval == SubscriptionRecurringInterval.month
+        assert subscription.recurring_interval_count == 1
+        assert subscription.user_metadata == {"key": "value"}
+
+        assert subscription.started_at is not None
+        assert subscription.current_period_start is not None
+        assert subscription.current_period_end is not None
+        assert subscription.started_at == subscription.current_period_start
+        assert subscription.current_period_end > subscription.current_period_start
+        assert subscription.anchor_day == subscription.current_period_start.day
+
+        assert_hooks_called_once(subscription_hooks, {"activated", "updated"})
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    @pytest.mark.auth
+    async def test_valid_snapshots_meter_interval_and_clock(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        organization: Organization,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+            meter_interval=SubscriptionRecurringInterval.month,
+            prices=[(None, "usd")],
+        )
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product.id,
+            customer_id=customer.id,
+        )
+
+        subscription = await subscription_service.create(
+            session, subscription_create, auth_subject
+        )
+
+        assert subscription.meter_interval == SubscriptionRecurringInterval.month
+        assert subscription.meter_interval_count == 1
+        assert (
+            subscription.current_meter_period_start == subscription.current_period_start
+        )
+        expected_end = SubscriptionRecurringInterval.month.get_next_period(
+            subscription.current_period_start, subscription.anchor_day, 1
+        )
+        assert subscription.current_meter_period_end == expected_end
+
+    @pytest.mark.auth
+    async def test_valid_without_meter_interval_leaves_clock_empty(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_price: Product,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product_recurring_free_price.id,
+            customer_id=customer.id,
+        )
+
+        subscription = await subscription_service.create(
+            session, subscription_create, auth_subject
+        )
+
+        assert subscription.meter_interval is None
+        assert subscription.meter_interval_count is None
+        assert subscription.current_meter_period_start is None
+        assert subscription.current_meter_period_end is None
+
+    @pytest.mark.auth
+    async def test_valid_with_external_customer_id(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_price: Product,
+        customer_external_id: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        assert customer_external_id.external_id is not None
+
+        subscription_create = SubscriptionCreateExternalCustomer(
+            product_id=product_recurring_free_price.id,
+            external_customer_id=customer_external_id.external_id,
+        )
+
+        subscription = await subscription_service.create(
+            session, subscription_create, auth_subject
+        )
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.product_id == product_recurring_free_price.id
+        assert subscription.customer_id == customer_external_id.id
+        assert subscription.prices == product_recurring_free_price.prices
+
+        assert_hooks_called_once(subscription_hooks, {"activated", "updated"})
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    @pytest.mark.auth
+    async def test_valid_free_seat_based(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        product_recurring_free_seat_based: Product,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product_recurring_free_seat_based.id,
+            customer_id=customer.id,
+        )
+
+        subscription = await subscription_service.create(
+            session, subscription_create, auth_subject
+        )
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.product_id == product_recurring_free_seat_based.id
+        assert subscription.customer_id == customer.id
+        assert subscription.seats == 1
+        assert subscription.amount == 0
+        assert subscription.currency == "usd"
+        assert subscription.recurring_interval == SubscriptionRecurringInterval.month
+
+        await session.refresh(customer)
+        assert customer.type == CustomerType.team
+
+        assert_hooks_called_once(subscription_hooks, {"activated", "updated"})
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    @pytest.mark.auth
+    async def test_paid_seat_based_rejected(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        organization: Organization,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product.id,
+            customer_id=customer.id,
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "product_id")
+        assert (
+            errors[0]["msg"]
+            == "Product is not free. The customer should go through a checkout to create a paid subscription."
+        )
+
+    @pytest.mark.auth
+    async def test_mixed_tier_seat_based_rejected(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        auth_subject: AuthSubject[User],
+        organization: Organization,
+        customer: Customer,
+        user_organization: UserOrganization,
+    ) -> None:
+        """Product with multi-tier pricing where tier 1 is $0/seat but tier 2 is $10/seat."""
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        # Create a seat price with mixed tiers manually
+        price = ProductPriceSeatUnit(
+            price_currency="usd",
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 1, "max_seats": 5, "price_per_seat": 0},
+                    {"min_seats": 6, "max_seats": None, "price_per_seat": 1000},
+                ]
+            },
+            product=product,
+        )
+        await save_fixture(price)
+        product.prices.append(price)
+        product.all_prices.append(price)
+
+        subscription_create = SubscriptionCreateCustomer(
+            product_id=product.id,
+            customer_id=customer.id,
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await subscription_service.create(
+                session, subscription_create, auth_subject
+            )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ("body", "product_id")
+        assert (
+            errors[0]["msg"]
+            == "Product is not free. The customer should go through a checkout to create a paid subscription."
+        )
+
+
+@pytest.mark.asyncio
+class TestCreateOrUpdateFromCheckout:
+    async def test_not_recurring_product(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_one_time: Product,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_one_time],
+            status=CheckoutStatus.confirmed,
+        )
+        with pytest.raises(NotARecurringProduct):
+            await subscription_service.create_or_update_from_checkout(
+                session, checkout, None
+            )
+
+    async def test_missing_customer(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product],
+            status=CheckoutStatus.confirmed,
+        )
+        with pytest.raises(MissingCheckoutCustomer):
+            await subscription_service.create_or_update_from_checkout(
+                session, checkout, None
+            )
+
+    async def test_new_fixed(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            tax_behavior=TaxBehavior.exclusive,
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.prices == product.prices
+        assert subscription.amount == checkout.total_amount
+        assert subscription.payment_method == payment_method
+        assert subscription.tax_behavior == TaxBehavior.exclusive
+
+        assert subscription.started_at is not None
+        assert subscription.current_period_start is not None
+        assert subscription.current_period_end is not None
+        assert subscription.started_at == subscription.current_period_start
+        assert subscription.current_period_end > subscription.current_period_start
+        assert subscription.anchor_day == subscription.current_period_start.day
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    async def test_new_custom(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_custom_price: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_recurring_custom_price],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            amount=4242,
+            currency="usd",
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.prices == product_recurring_custom_price.prices
+        assert subscription.amount == checkout.total_amount
+        assert subscription.currency == checkout.currency
+        assert subscription.payment_method == payment_method
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    async def test_new_free(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_free_price: Product,
+        customer: Customer,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_recurring_free_price],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, None
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.prices == product_recurring_free_price.prices
+        assert subscription.amount == 0
+        assert subscription.currency == "usd"
+        assert subscription.payment_method is None
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    async def test_new_metered(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_metered: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_recurring_metered],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.prices == product_recurring_metered.prices
+        assert subscription.amount == 0
+        assert subscription.currency == "usd"
+        assert subscription.payment_method == payment_method
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+        event_repository = EventRepository.from_session(session)
+        for subscription_meter in subscription.meters:
+            meter_reset = await event_repository.get_latest_meter_reset(
+                customer, subscription_meter.meter_id
+            )
+            assert meter_reset is not None
+
+    async def test_new_custom_discount_percentage_100(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_custom_price: Product,
+        customer: Customer,
+        discount_percentage_100: Discount,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_recurring_custom_price],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            amount=4242,
+            currency="usd",
+            discount=discount_percentage_100,
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+        assert subscription.prices == product_recurring_custom_price.prices
+        assert subscription.amount == 0
+        assert subscription.currency == checkout.currency
+        assert subscription.payment_method == payment_method
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    async def test_upgrade_fixed(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_free_price: Product,
+        product: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture,
+            product=product_recurring_free_price,
+            customer=customer,
+            status=SubscriptionStatus.active,
+            tax_behavior=TaxBehavior.inclusive,
+        )
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            subscription=subscription,
+            tax_behavior=TaxBehavior.exclusive,
+        )
+        previous_current_period_start = subscription.current_period_start
+        previous_current_period_end = subscription.current_period_end
+        previous_started_at = subscription.started_at
+
+        (
+            updated_subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is False
+
+        assert updated_subscription.status == SubscriptionStatus.active
+        assert updated_subscription.prices == product.prices
+        assert updated_subscription.amount == checkout.total_amount
+        assert updated_subscription.currency == checkout.currency
+        assert updated_subscription.payment_method == payment_method
+        assert updated_subscription.tax_behavior == TaxBehavior.exclusive
+
+        # Started at doesn't change, but current period does
+        assert updated_subscription.started_at == previous_started_at
+        assert updated_subscription.current_period_start > previous_current_period_start
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert (
+            updated_subscription.anchor_day
+            == updated_subscription.current_period_start.day
+        )
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(
+            session, updated_subscription
+        )
+
+    async def test_trial(
+        self,
+        enqueue_benefits_grants_mock: MagicMock,
+        publish_checkout_event_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=1,
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.trialing
+        assert subscription.prices == product.prices
+        assert subscription.amount == checkout.total_amount
+        assert subscription.payment_method == payment_method
+
+        assert subscription.started_at is not None
+        assert subscription.current_period_start is not None
+        assert subscription.current_period_end is not None
+        assert subscription.started_at == subscription.current_period_start
+        assert subscription.current_period_end > subscription.current_period_start
+        assert subscription.current_period_end == checkout.trial_end
+        assert subscription.trial_start == subscription.current_period_start
+        assert subscription.anchor_day == subscription.current_period_start.day
+
+        publish_checkout_event_mock.assert_called_once_with(
+            checkout.client_secret, CheckoutEvent.subscription_created
+        )
+        enqueue_benefits_grants_mock.assert_called_once_with(session, subscription)
+
+    async def test_multi_currencies(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product_recurring_multiple_currencies: Product,
+        customer: Customer,
+        payment_method: PaymentMethod,
+    ) -> None:
+        checkout = await create_checkout(
+            save_fixture,
+            products=[product_recurring_multiple_currencies],
+            status=CheckoutStatus.confirmed,
+            customer=customer,
+            currency="eur",
+        )
+
+        (
+            subscription,
+            created,
+        ) = await subscription_service.create_or_update_from_checkout(
+            session, checkout, payment_method
+        )
+
+        assert created is True
+
+        assert subscription.status == SubscriptionStatus.active
+
+        currency_prices = PriceSet.from_prices(
+            product_recurring_multiple_currencies.prices, "eur"
+        )
+
+        assert len(subscription.prices) == len(currency_prices)
+        assert subscription.amount == checkout.total_amount
+        assert subscription.payment_method == payment_method
+        assert subscription.currency == "eur"
+
+
+@pytest.mark.asyncio
+class TestApplyUpdate:
+    async def test_snapshots_meter_interval_on_product_change(
+        self,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+        )
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+            meter_interval=SubscriptionRecurringInterval.month,
+        )
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        assert subscription.meter_interval is None
+
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.prorate,
+            product=new_product,
+        )
+        updated = subscription_update.apply_update()
+
+        # The new product's meter cycle is snapshotted, like recurring_interval.
+        assert updated.meter_interval == SubscriptionRecurringInterval.month
+        assert updated.meter_interval_count == 1
+        # ...and the meter clock is re-anchored to the current billing period, so the
+        # two-clock scheduler wakes on the new cadence (without this it stays NULL).
+        assert updated.current_meter_period_start == updated.current_period_start
+        assert updated.current_meter_period_end is not None
+        assert updated.current_meter_period_end > updated.current_meter_period_start
+
+    async def test_clears_meter_clock_changing_to_non_metered_product(
+        self,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+            meter_interval=SubscriptionRecurringInterval.month,
+        )
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+        )
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.meter_interval = SubscriptionRecurringInterval.month
+        subscription.meter_interval_count = 1
+        subscription.initialize_meter_period(subscription.current_period_start)
+        await save_fixture(subscription)
+        assert subscription.current_meter_period_start is not None
+
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.prorate,
+            product=new_product,
+        )
+        updated = subscription_update.apply_update()
+
+        assert updated.meter_interval is None
+        assert updated.current_meter_period_start is None
+        assert updated.current_meter_period_end is None
+
+
+@pytest.mark.asyncio
+class TestCycle:
+    async def test_inactive(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        with pytest.raises(InactiveSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.cycle(session, ctx, subscription)
+
+    async def test_fixed_price(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        webhook_service_send_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.ended_at is None
+        assert updated_subscription.current_period_start == previous_current_period_end
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+
+        events = await get_all_by_name(session, SystemEvent.subscription_cycled)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["amount"] == subscription.amount
+        assert event.user_metadata["currency"] == subscription.currency
+        assert (
+            event.user_metadata["recurring_interval"]
+            == subscription.recurring_interval.value
+        )
+        assert (
+            event.user_metadata["recurring_interval_count"]
+            == subscription.recurring_interval_count
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+        price = product.prices[0]
+        assert is_fixed_price(price)
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 1
+        billing_entry = billing_entries[0]
+        assert (
+            billing_entry.start_timestamp == updated_subscription.current_period_start
+        )
+        assert billing_entry.end_timestamp == updated_subscription.current_period_end
+        assert billing_entry.direction == BillingEntryDirection.debit
+        assert billing_entry.customer_id == customer.id
+        assert billing_entry.product_price_id == price.id
+        assert billing_entry.event_id == event.id
+        assert billing_entry.amount == price.price_amount
+        assert billing_entry.currency == price.price_currency
+
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            subscription.id,
+            OrderBillingReasonInternal.subscription_cycle,
+        )
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated_subscription,
+        )
+
+        enqueue_email_mock.assert_not_called()
+
+    async def test_free_price(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product_recurring_free_price: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_free_price,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.cycle(session, ctx, subscription)
+
+        price = product_recurring_free_price.prices[0]
+        assert price.is_free
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 1
+        billing_entry = billing_entries[0]
+        assert billing_entry.amount == 0
+        assert billing_entry.currency == subscription.currency
+
+    @freeze_time("2024-01-15")
+    async def test_discount_repetition(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.fixed,
+            amounts={"usd": 1000},
+            duration=DiscountDuration.repeating,
+            duration_in_months=3,
+            organization=organization,
+        )
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount,
+            scheduler_locked_at=utc_now(),
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            second_month_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+        assert second_month_subscription.discount == discount
+
+        async with SubscriptionUpdateContext(
+            session, second_month_subscription, subscription_service
+        ) as ctx:
+            third_month_subscription = await subscription_service.cycle(
+                session, ctx, second_month_subscription
+            )
+        assert third_month_subscription.discount == discount
+
+        async with SubscriptionUpdateContext(
+            session, third_month_subscription, subscription_service
+        ) as ctx:
+            fourth_month_subscription = await subscription_service.cycle(
+                session, ctx, third_month_subscription
+            )
+        assert fourth_month_subscription.discount is None
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 3
+
+        (
+            second_month_billing_entry,
+            third_month_billing_entry,
+            fourth_month_billing_entry,
+        ) = billing_entries
+        assert second_month_billing_entry.discount == discount
+        assert third_month_billing_entry.discount == discount
+        assert fourth_month_billing_entry.discount is None
+
+    @freeze_time("2024-01-15")
+    async def test_nth_month_cycle(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product_recurring_every_second_month: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_every_second_month,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+
+        first_period_start = subscription.current_period_start
+        first_period_end = subscription.current_period_end
+        assert first_period_start is not None
+        assert first_period_end is not None
+        assert first_period_end == first_period_start.replace(month=3)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            second_cycle_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+        second_period_start = second_cycle_subscription.current_period_start
+        second_period_end = second_cycle_subscription.current_period_end
+        assert second_period_start == first_period_end
+        assert second_period_end is not None
+        assert second_period_end == first_period_end.replace(month=5)
+
+        async with SubscriptionUpdateContext(
+            session, second_cycle_subscription, subscription_service
+        ) as ctx:
+            third_cycle_subscription = await subscription_service.cycle(
+                session, ctx, second_cycle_subscription
+            )
+        assert third_cycle_subscription.current_period_start == second_period_end
+        assert third_cycle_subscription.current_period_end is not None
+        assert third_cycle_subscription.current_period_end == second_period_end.replace(
+            month=7
+        )
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 2
+
+        second_cycle_billing_entry, third_cycle_billing_entry = billing_entries
+        assert second_cycle_billing_entry.start_timestamp == second_period_start
+        assert second_cycle_billing_entry.end_timestamp == second_period_end
+        assert (
+            third_cycle_billing_entry.start_timestamp
+            == third_cycle_subscription.current_period_start
+        )
+        assert (
+            third_cycle_billing_entry.end_timestamp
+            == third_cycle_subscription.current_period_end
+        )
+
+    async def test_anchor_monthly_cycle(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+            current_period_start=datetime(2024, 1, 31, tzinfo=UTC),
+        )
+        assert subscription.anchor_day == 31
+        assert subscription.recurring_interval_count == 1
+        assert subscription.current_period_start.month == 1
+        assert subscription.current_period_end.month == 2
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            second_cycle_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+        second_period_start = second_cycle_subscription.current_period_start
+        assert second_period_start.month == 2
+        assert second_period_start.day == 29
+        second_period_end = second_cycle_subscription.current_period_end
+        assert second_period_end.month == 3
+        assert second_period_end.day == 31
+
+        async with SubscriptionUpdateContext(
+            session, second_cycle_subscription, subscription_service
+        ) as ctx:
+            third_cycle_subscription = await subscription_service.cycle(
+                session, ctx, second_cycle_subscription
+            )
+        third_period_start = third_cycle_subscription.current_period_start
+        assert third_period_start.month == 3
+        assert third_period_start.day == 31
+        third_period_end = third_cycle_subscription.current_period_end
+        assert third_period_end.month == 4
+        assert third_period_end.day == 30
+
+    async def test_cancel_at_period_end(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=True,
+            scheduler_locked_at=utc_now(),
+        )
+
+        previous_current_period_start = subscription.current_period_start
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.canceled
+        # ended_at should be set to the current time, not to ends_at
+        assert updated_subscription.ended_at is not None
+        assert updated_subscription.ended_at <= utc_now()
+        # ends_at is the scheduled end time (future), ended_at is when it actually ended (now)
+        assert updated_subscription.ends_at is not None
+        assert updated_subscription.ended_at < updated_subscription.ends_at
+        assert (
+            updated_subscription.current_period_start == previous_current_period_start
+        )
+        assert updated_subscription.current_period_end == previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+
+        events = await get_all_by_name(session, SystemEvent.subscription_revoked)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["amount"] == subscription.amount
+        assert event.user_metadata["currency"] == subscription.currency
+        assert (
+            event.user_metadata["recurring_interval"]
+            == subscription.recurring_interval.value
+        )
+        assert (
+            event.user_metadata["recurring_interval_count"]
+            == subscription.recurring_interval_count
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 0
+
+        enqueue_job_mock.assert_any_call(
+            "benefit.enqueue_benefits_grants",
+            task="revoke",
+            customer_id=customer.id,
+            product_id=product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            subscription.id,
+            OrderBillingReasonInternal.subscription_cancel,
+        )
+
+        enqueue_email_mock.assert_called_once()
+        assert isinstance(enqueue_email_mock.call_args[0][0], SubscriptionRevokedEmail)
+        subject = enqueue_email_mock.call_args.kwargs["subject"]
+        assert "ended" in subject.lower()
+
+    @freeze_time("2024-01-15 10:00:00")
+    async def test_cancel_at_period_end_sets_ended_at_to_current_time(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        """Test that ended_at is set to the current time when subscription ends, not to ends_at."""
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=True,
+            scheduler_locked_at=utc_now(),
+        )
+
+        # Record when the cycle runs - this should be the ended_at timestamp
+        cycle_time = utc_now()
+
+        # ends_at is set to current_period_end (in the future)
+        assert subscription.ends_at is not None
+        assert subscription.ends_at == subscription.current_period_end
+        assert subscription.ends_at > cycle_time
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        # ended_at should be set to the current time when the cycle ran, not to ends_at
+        assert updated_subscription.status == SubscriptionStatus.canceled
+        assert updated_subscription.ended_at == cycle_time
+
+    async def test_trial_end(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        previous_trial_start = subscription.trial_start
+        previous_trial_end = subscription.trial_end
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.ended_at is None
+        assert updated_subscription.current_period_start == previous_current_period_end
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+        assert updated_subscription.status == SubscriptionStatus.active
+        assert updated_subscription.trial_start == previous_trial_start
+        assert updated_subscription.trial_end == previous_trial_end
+
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            subscription.id,
+            OrderBillingReasonInternal.subscription_cycle_after_trial,
+        )
+
+        enqueue_email_mock.assert_not_called()
+
+    @freeze_time("2024-04-28 12:00:00")
+    async def test_trial_end_rebases_anchor_to_trial_end_day(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+            scheduler_locked_at=utc_now(),
+        )
+        assert subscription.anchor_day == 28
+        assert subscription.trial_start == datetime(2024, 4, 28, 12, 0, 0, tzinfo=UTC)
+        assert subscription.trial_end == datetime(2024, 5, 5, 12, 0, 0, tzinfo=UTC)
+        assert subscription.current_period_end == subscription.trial_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.active
+        assert updated_subscription.anchor_day == 5
+        assert updated_subscription.current_period_start == subscription.trial_end
+        assert updated_subscription.current_period_end == datetime(
+            2024, 6, 5, 12, 0, 0, tzinfo=UTC
+        )
+
+    async def test_trial_end_with_once_discount(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Create a "once" discount (e.g., 100% off)
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=10_000,  # 100%
+            duration=DiscountDuration.once,
+            organization=organization,
+            code="TRIAL100",
+        )
+
+        # Create trialing subscription with the discount
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount,
+            scheduler_locked_at=utc_now(),
+        )
+
+        # Verify discount is applied
+        assert subscription.discount == discount
+        assert subscription.status == SubscriptionStatus.trialing
+
+        # Cycle the subscription (trial ends, first billing cycle)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        # Verify discount is STILL applied after trial ends
+        # This is the first actual billing cycle, so "once" discount should apply
+        assert updated_subscription.discount == discount
+        assert updated_subscription.status == SubscriptionStatus.active
+
+        # Verify billing entry was created with discount
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) > 0
+        cycle_entries = [
+            entry for entry in billing_entries if entry.type == BillingEntryType.cycle
+        ]
+        assert len(cycle_entries) == 1
+        assert cycle_entries[0].discount == discount
+        assert cycle_entries[0].discount_amount is not None
+        assert cycle_entries[0].discount_amount > 0
+
+        # Now cycle again (second billing period)
+        async with SubscriptionUpdateContext(
+            session, updated_subscription, subscription_service
+        ) as ctx:
+            second_cycle_subscription = await subscription_service.cycle(
+                session, ctx, updated_subscription
+            )
+
+        # Verify discount is NOW removed (used up after first billing cycle)
+        assert second_cycle_subscription.discount is None
+
+    async def test_trial_end_with_repeating_discount(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        """Test that repeating discounts applied during checkout with trial
+        are properly tracked from the first billing cycle after trial ends."""
+        # Create a 3-month repeating discount
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.fixed,
+            amounts={"usd": 1000},
+            duration=DiscountDuration.repeating,
+            duration_in_months=3,
+            organization=organization,
+        )
+
+        # Create trialing subscription with the discount
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount,
+            scheduler_locked_at=utc_now(),
+        )
+
+        # Verify initial state: discount is set but discount_applied_at is None
+        # (discount hasn't been applied to a billing cycle yet)
+        assert subscription.discount == discount
+        assert subscription.discount_applied_at is None
+        assert subscription.status == SubscriptionStatus.trialing
+
+        # Cycle 1: Trial ends, first billing cycle
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            first_billing_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        # Verify discount_applied_at is now set to the first billing period start
+        assert first_billing_subscription.discount == discount
+        assert first_billing_subscription.discount_applied_at is not None
+        assert (
+            first_billing_subscription.discount_applied_at
+            == first_billing_subscription.current_period_start
+        )
+        assert first_billing_subscription.status == SubscriptionStatus.active
+
+        # Cycle 2: Second billing cycle (2nd month of discount)
+        async with SubscriptionUpdateContext(
+            session, first_billing_subscription, subscription_service
+        ) as ctx:
+            second_billing_subscription = await subscription_service.cycle(
+                session, ctx, first_billing_subscription
+            )
+        assert second_billing_subscription.discount == discount
+
+        # Cycle 3: Third billing cycle (3rd month of discount)
+        async with SubscriptionUpdateContext(
+            session, second_billing_subscription, subscription_service
+        ) as ctx:
+            third_billing_subscription = await subscription_service.cycle(
+                session, ctx, second_billing_subscription
+            )
+        assert third_billing_subscription.discount == discount
+
+        # Cycle 4: Fourth billing cycle - discount should now be expired
+        async with SubscriptionUpdateContext(
+            session, third_billing_subscription, subscription_service
+        ) as ctx:
+            fourth_billing_subscription = await subscription_service.cycle(
+                session, ctx, third_billing_subscription
+            )
+        assert fourth_billing_subscription.discount is None
+
+        # Verify billing entries - 3 should have discount, 1 should not
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        cycle_entries = [
+            entry for entry in billing_entries if entry.type == BillingEntryType.cycle
+        ]
+        assert len(cycle_entries) == 4
+
+        # First 3 entries should have discount applied
+        assert cycle_entries[0].discount == discount
+        assert cycle_entries[1].discount == discount
+        assert cycle_entries[2].discount == discount
+        # Fourth entry should have no discount
+        assert cycle_entries[3].discount is None
+
+    async def test_pending_update_product(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_second: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.prorate,
+            product=product_second,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.ended_at is None
+        assert updated_subscription.current_period_start == previous_current_period_end
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+
+        assert updated_subscription.product == product_second
+
+        price = product_second.prices[0]
+        assert is_fixed_price(price)
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 1
+        billing_entry = billing_entries[0]
+        assert (
+            billing_entry.start_timestamp == updated_subscription.current_period_start
+        )
+        assert billing_entry.end_timestamp == updated_subscription.current_period_end
+        assert billing_entry.direction == BillingEntryDirection.debit
+        assert billing_entry.product_price_id == price.id
+
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            subscription.id,
+            OrderBillingReasonInternal.subscription_cycle,
+        )
+
+        enqueue_job_mock.assert_any_call(
+            "benefit.enqueue_benefits_grants",
+            task="grant",
+            customer_id=customer.id,
+            product_id=product_second.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+        assert updated_subscription.pending_update is None
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = await subscription_update_repository.get_by_id(
+            subscription_update.id
+        )
+        assert updated_subscription_update is not None
+        assert updated_subscription_update.applied_at is not None
+
+    async def test_pending_update_product_prices_archived(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_second: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.prorate,
+            product=product_second,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        # Archive the target product's prices in the subscription's currency
+        # after the update was scheduled but before it's applied. Expire the
+        # relationship so the cycle re-reads the filtered prices, as it would in
+        # a fresh worker session.
+        for price in product_second.prices:
+            price.is_archived = True
+            await save_fixture(price)
+        session.expire(product_second, ["prices"])
+
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        # The stale update is discarded and the subscription cycles normally on
+        # its current product instead of becoming permanently locked.
+        assert updated_subscription.product == product
+        assert updated_subscription.ended_at is None
+        assert updated_subscription.current_period_start == previous_current_period_end
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+        assert updated_subscription.pending_update is None
+
+        price = product.prices[0]
+        assert is_fixed_price(price)
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 1
+        assert billing_entries[0].product_price_id == price.id
+
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            subscription.id,
+            OrderBillingReasonInternal.subscription_cycle,
+        )
+
+        assert not any(
+            c.args and c.args[0] == "benefit.enqueue_benefits_grants"
+            for c in enqueue_job_mock.call_args_list
+        )
+
+        # The scheduled update is soft-deleted, not applied.
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        stale_update = await subscription_update_repository.get_by_id(
+            subscription_update.id,
+            include_deleted=True,
+        )
+        assert stale_update is not None
+        assert stale_update.applied_at is None
+        assert stale_update.deleted_at is not None
+
+    async def test_pending_update_seats(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription, SubscriptionProrationBehavior.prorate, seats=10
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        previous_current_period_end = subscription.current_period_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.ended_at is None
+        assert updated_subscription.current_period_start == previous_current_period_end
+        assert updated_subscription.current_period_end is not None
+        assert previous_current_period_end is not None
+        assert updated_subscription.current_period_end > previous_current_period_end
+        assert updated_subscription.scheduler_locked_at is None
+
+        assert updated_subscription.seats == 10
+        assert updated_subscription.pending_update is None
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = await subscription_update_repository.get_by_id(
+            subscription_update.id
+        )
+        assert updated_subscription_update is not None
+        assert updated_subscription_update.applied_at is not None
+
+    async def test_pending_update_product_interval_change(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        annual_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.year,
+            prices=[(10000, "usd")],
+        )
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.next_period,
+            product=annual_product,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        old_period_end = subscription.current_period_end
+        assert old_period_end is not None
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        # The new period should start exactly at the old period end
+        assert updated_subscription.current_period_start == old_period_end
+        # The new period should end one year after the old period end (not two years)
+        assert updated_subscription.current_period_end == (
+            SubscriptionRecurringInterval.year.get_next_period(
+                old_period_end, updated_subscription.current_period_start.day, 1
+            )
+        )
+        assert updated_subscription.anchor_day == subscription.anchor_day
+        assert updated_subscription.product == annual_product
+        assert updated_subscription.pending_update is None
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 1
+        billing_entry = billing_entries[0]
+        assert (
+            billing_entry.start_timestamp == updated_subscription.current_period_start
+        )
+        assert billing_entry.end_timestamp == updated_subscription.current_period_end
+
+    async def test_cycle_rearms_meter_clock(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        enqueue_email_mock: MagicMock,
+        webhook_service_send_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        subscription.meter_interval = SubscriptionRecurringInterval.month
+        subscription.meter_interval_count = 1
+        subscription.current_meter_period_start = subscription.current_period_start
+        subscription.current_meter_period_end = subscription.current_period_end
+        await save_fixture(subscription)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cycle(session, ctx, subscription)
+
+        # The meter clock re-arms off the new billing period start.
+        assert updated.current_meter_period_start == updated.current_period_start
+        expected_end = SubscriptionRecurringInterval.month.get_next_period(
+            updated.current_period_start, updated.anchor_day, 1
+        )
+        assert updated.current_meter_period_end == expected_end
+
+
+@pytest.mark.asyncio
+class TestRevoke:
+    async def test_already_canceled(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.canceled,
+        )
+
+        with pytest.raises(AlreadyCanceledSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.revoke(session, ctx, subscription)
+
+    async def test_valid(
+        self,
+        frozen_time: datetime,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_benefits_grants_mock: MagicMock,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.revoke(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.canceled
+        assert updated_subscription.canceled_at == frozen_time
+        assert updated_subscription.ends_at == frozen_time
+        assert updated_subscription.ended_at == frozen_time
+
+        enqueue_benefits_grants_mock.assert_called_once_with(
+            session, updated_subscription
+        )
+
+        # Verify that the void pending orders task is enqueued
+        enqueue_job_mock.assert_any_call(
+            "order.void_pending_orders_for_subscription", subscription.id
+        )
+
+    async def test_revoke_scheduled_cancellation_sends_canceled_hook(
+        self,
+        frozen_time: datetime,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription_hooks: Hooks,
+        enqueue_benefits_grants_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_canceled_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=True,
+        )
+        assert subscription.canceled_at is not None
+        assert subscription.cancel_at_period_end is True
+        reset_hooks(subscription_hooks)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.revoke(session, ctx, subscription)
+
+        subscription_hooks.canceled.assert_called_once()
+        subscription_hooks.revoked.assert_called_once()
+
+
+@pytest.mark.asyncio
+class TestCancel:
+    async def test_repeat_cancel_raises(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_canceled_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        assert subscription.cancel_at_period_end is True
+
+        with pytest.raises(AlreadyCanceledSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.cancel(session, ctx, subscription)
+
+    async def test_past_due_no_grace_cancels_at_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now()
+        await save_fixture(subscription)
+        await create_order(
+            save_fixture,
+            customer=customer,
+            product=product,
+            subscription=subscription,
+            status=OrderStatus.pending,
+            next_payment_attempt_at=utc_now(),
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cancel(session, ctx, subscription)
+
+        assert updated.status == SubscriptionStatus.past_due
+        assert updated.cancel_at_period_end is True
+        void_calls = [
+            call_args
+            for call_args in enqueue_job_mock.call_args_list
+            if call_args[0][0] == "order.void_pending_orders_for_subscription"
+        ]
+        assert len(void_calls) == 0
+
+    async def test_past_due_with_grace_period_cancels_at_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        product.organization.subscription_settings = {
+            **product.organization.subscription_settings,
+            "benefit_revocation_grace_period": 7,
+        }
+        await save_fixture(product.organization)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now() - timedelta(days=8)
+        await save_fixture(subscription)
+        await create_order(
+            save_fixture,
+            customer=customer,
+            product=product,
+            subscription=subscription,
+            status=OrderStatus.pending,
+            next_payment_attempt_at=utc_now(),
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cancel(session, ctx, subscription)
+
+        assert updated.status == SubscriptionStatus.past_due
+        assert updated.cancel_at_period_end is True
+        assert updated.ends_at == subscription.current_period_end
+        void_calls = [
+            call_args
+            for call_args in enqueue_job_mock.call_args_list
+            if call_args[0][0] == "order.void_pending_orders_for_subscription"
+        ]
+        assert len(void_calls) == 0
+
+    async def test_active_cancels_at_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cancel(session, ctx, subscription)
+
+        assert updated.status == SubscriptionStatus.active
+        assert updated.cancel_at_period_end is True
+        void_calls = [
+            call_args
+            for call_args in enqueue_job_mock.call_args_list
+            if call_args[0][0] == "order.void_pending_orders_for_subscription"
+        ]
+        assert len(void_calls) == 0
+
+
+@pytest.mark.asyncio
+class TestUncancel:
+    async def test_not_canceled(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        with pytest.raises(BadRequest):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.uncancel(session, ctx, subscription)
+
+    async def test_valid(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=True,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.uncancel(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.active
+        assert updated_subscription.cancel_at_period_end is False
+        assert updated_subscription.ends_at is None
+        assert updated_subscription.canceled_at is None
+
+    async def test_uncancel_active(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        assert subscription.cancel_at_period_end is False
+
+        with pytest.raises(BadRequest):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.uncancel(session, ctx, subscription)
+
+    async def test_uncancel_already_revoked(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_canceled_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=False,
+            revoke=True,
+        )
+        assert subscription.cancel_at_period_end is False
+        assert subscription.ended_at
+        assert subscription.canceled_at
+
+        with pytest.raises(ResourceUnavailable):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.uncancel(session, ctx, subscription)
+
+    async def test_uncancel_past_due(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.past_due,
+            cancel_at_period_end=True,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.uncancel(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.past_due
+        assert updated_subscription.cancel_at_period_end is False
+        assert updated_subscription.ends_at is None
+        assert updated_subscription.canceled_at is None
+
+
+@pytest.mark.asyncio
+class TestPause:
+    async def test_not_active(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.past_due,
+        )
+
+        with pytest.raises(CannotPauseSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.pause(session, ctx, subscription)
+
+    async def test_scheduled_to_cancel(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            cancel_at_period_end=True,
+        )
+
+        with pytest.raises(CannotPauseSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.pause(session, ctx, subscription)
+
+    async def test_resumes_at_before_period_end(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        mocker.patch.object(subscription_service, "send_paused_email")
+        current_period_end = utc_now() + timedelta(days=30)
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            current_period_end=current_period_end,
+        )
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.pause(
+                    session,
+                    ctx,
+                    subscription,
+                    resumes_at=current_period_end - timedelta(days=1),
+                )
+
+    async def test_valid(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        send_paused_email_mock = mocker.patch.object(
+            subscription_service, "send_paused_email"
+        )
+        current_period_end = utc_now() + timedelta(days=30)
+        resumes_at = current_period_end + timedelta(days=30)
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            current_period_end=current_period_end,
+        )
+        reset_hooks(subscription_hooks)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.pause(
+                session, ctx, subscription, resumes_at=resumes_at
+            )
+
+        # Still active until the end of the current period, only scheduled to pause.
+        assert updated.status == SubscriptionStatus.active
+        assert updated.pause_at_period_end is True
+        assert updated.resumes_at == resumes_at
+        assert updated.paused_at is None
+        # Benefits stay granted; the customer is notified at request time.
+        enqueue_benefits_grants_mock.assert_not_called()
+        send_paused_email_mock.assert_called_once()
+        assert_hooks_called_once(subscription_hooks, {"updated"})
+
+    async def test_valid_indefinite(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        send_paused_email_mock = mocker.patch.object(
+            subscription_service, "send_paused_email"
+        )
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.pause(session, ctx, subscription)
+
+        assert updated.pause_at_period_end is True
+        assert updated.resumes_at is None
+        send_paused_email_mock.assert_called_once()
+
+    async def test_cycle_pauses_at_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            scheduler_locked_at=utc_now(),
+        )
+        subscription.pause_at_period_end = True
+        subscription.resumes_at = utc_now() + timedelta(days=60)
+        await save_fixture(subscription)
+        reset_hooks(subscription_hooks)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cycle(session, ctx, subscription)
+
+        assert updated.status == SubscriptionStatus.paused
+        assert updated.paused_at is not None
+        assert updated.pause_at_period_end is False
+        assert updated.scheduler_locked_at is None
+        # Benefits revoked, no order created for the paused period.
+        enqueue_benefits_grants_mock.assert_called_once_with(session, updated)
+        order_calls = [
+            call
+            for call in enqueue_job_mock.call_args_list
+            if call.args and call.args[0] == "order.create_subscription_order"
+        ]
+        assert order_calls == []
+        assert_hooks_called_once(subscription_hooks, {"updated", "paused"})
+
+
+@pytest.mark.asyncio
+class TestCancelScheduledPause:
+    async def test_not_scheduled(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        with pytest.raises(NoScheduledPause):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.cancel_scheduled_pause(
+                    session, ctx, subscription
+                )
+
+    async def test_valid(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.pause_at_period_end = True
+        subscription.resumes_at = utc_now() + timedelta(days=30)
+        await save_fixture(subscription)
+        reset_hooks(subscription_hooks)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.cancel_scheduled_pause(
+                session, ctx, subscription
+            )
+
+        assert updated.status == SubscriptionStatus.active
+        assert updated.pause_at_period_end is False
+        assert updated.resumes_at is None
+        assert_hooks_called_once(subscription_hooks, {"updated"})
+
+
+@pytest.mark.asyncio
+class TestResume:
+    async def test_not_paused(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        with pytest.raises(NotPausedSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.resume(session, ctx, subscription)
+
+    async def test_valid(
+        self,
+        frozen_time: datetime,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        enqueue_benefits_grants_mock: MagicMock,
+        subscription_hooks: Hooks,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.paused,
+        )
+        subscription.paused_at = frozen_time - timedelta(days=10)
+        subscription.resumes_at = frozen_time
+        await save_fixture(subscription)
+        reset_hooks(subscription_hooks)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.resume(session, ctx, subscription)
+
+        # A fresh billing period starts now and the customer is charged.
+        assert updated.status == SubscriptionStatus.active
+        assert updated.paused_at is None
+        assert updated.resumes_at is None
+        assert updated.current_period_start == frozen_time
+        assert updated.current_period_end is not None
+        assert updated.current_period_end > frozen_time
+        enqueue_benefits_grants_mock.assert_called_once_with(session, updated)
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order", subscription.id, ANY
+        )
+        assert_hooks_called_once(subscription_hooks, {"updated", "resumed"})
+
+
+async def create_event_billing_entry(
+    save_fixture: SaveFixture,
+    *,
+    customer: Customer,
+    product: Product,
+    price: ProductPrice,
+    subscription: Subscription,
+    tokens: int,
+) -> BillingEntry:
+    event = await create_event(
+        save_fixture,
+        organization=customer.organization,
+        customer=customer,
+        metadata={"tokens": tokens},
+    )
+    billing_entry = BillingEntry(
+        start_timestamp=event.timestamp,
+        end_timestamp=event.timestamp,
+        type=BillingEntryType.metered,
+        direction=BillingEntryDirection.debit,
+        customer=customer,
+        product_price=price,
+        subscription=subscription,
+        event=event,
+    )
+    await save_fixture(billing_entry)
+    return billing_entry
+
+
+UpdateMetersFixture: TypeAlias = tuple[Meter, Product, MeteredPrice, Subscription]
+
+
+@pytest_asyncio.fixture
+async def update_meters_fixtures(
+    mocker: MockerFixture,
+    session: AsyncSession,
+    save_fixture: SaveFixture,
+    customer: Customer,
+    organization: Organization,
+) -> UpdateMetersFixture:
+    meter = await create_meter(
+        save_fixture,
+        filter=Filter(conjunction=FilterConjunction.and_, clauses=[]),
+        aggregation=PropertyAggregation(
+            func=AggregationFunction.sum, property="tokens"
+        ),
+        organization=organization,
+    )
+    product = await create_product(
+        save_fixture,
+        organization=organization,
+        recurring_interval=SubscriptionRecurringInterval.month,
+        prices=[(meter, Decimal(100), None, "usd")],
+    )
+    price = product.prices[0]
+    assert is_metered_price(price)
+    subscription = await create_active_subscription(
+        save_fixture, product=product, customer=customer
+    )
+
+    return meter, product, price, subscription
+
+
+@pytest.mark.asyncio
+class TestUpdateMeters:
+    async def test_no_entries(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        update_meters_fixtures: UpdateMetersFixture,
+    ) -> None:
+        meter, product, price, subscription = update_meters_fixtures
+        subscription_meter = subscription.meters[0]
+        subscription_meter.consumed_units = Decimal(100)
+        subscription_meter.credited_units = 0
+        subscription_meter.amount = 10000
+        await save_fixture(subscription_meter)
+
+        updated_subscription = await subscription_service.update_meters(
+            session, subscription
+        )
+
+        assert len(updated_subscription.meters) == 1
+        updated_subscription_meter = updated_subscription.meters[0]
+        assert subscription_meter.id == updated_subscription_meter.id
+        assert updated_subscription_meter.meter == meter
+        assert updated_subscription_meter.consumed_units == 0
+        assert updated_subscription_meter.credited_units == 0
+        assert updated_subscription_meter.amount == 0
+
+    async def test_basic(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        update_meters_fixtures: UpdateMetersFixture,
+    ) -> None:
+        meter, product, price, subscription = update_meters_fixtures
+        subscription_meter = subscription.meters[0]
+        entries = [
+            await create_event_billing_entry(
+                save_fixture,
+                customer=customer,
+                product=product,
+                price=price,
+                subscription=subscription,
+                tokens=10,
+            ),
+            await create_event_billing_entry(
+                save_fixture,
+                customer=customer,
+                product=product,
+                price=price,
+                subscription=subscription,
+                tokens=20,
+            ),
+            await create_event_billing_entry(
+                save_fixture,
+                customer=customer,
+                product=product,
+                price=price,
+                subscription=subscription,
+                tokens=30,
+            ),
+        ]
+
+        updated_subscription = await subscription_service.update_meters(
+            session, subscription
+        )
+
+        assert len(updated_subscription.meters) == 1
+        updated_subscription_meter = updated_subscription.meters[0]
+
+        assert subscription_meter.id == updated_subscription_meter.id
+        assert updated_subscription_meter.meter == meter
+        assert updated_subscription_meter.consumed_units == 60
+        assert updated_subscription_meter.credited_units == 0
+        assert updated_subscription_meter.amount == 6000
+
+
+@pytest.mark.asyncio
+class TestEnqueueBenefitsGrants:
+    @pytest.mark.parametrize(
+        "status", [SubscriptionStatus.incomplete, SubscriptionStatus.incomplete_expired]
+    )
+    async def test_incomplete_subscription(
+        self,
+        status: SubscriptionStatus,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        benefits: list[Benefit],
+        subscription: Subscription,
+    ) -> None:
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        product = await set_product_benefits(
+            save_fixture,
+            product=product,
+            benefits=benefits,
+        )
+        subscription.status = status
+
+        # then
+        session.expunge_all()
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+
+        enqueue_job_mock.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "status", [SubscriptionStatus.trialing, SubscriptionStatus.active]
+    )
+    async def test_active_subscription(
+        self,
+        status: SubscriptionStatus,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        benefits: list[Benefit],
+        subscription: Subscription,
+    ) -> None:
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        product = await set_product_benefits(
+            save_fixture,
+            product=product,
+            benefits=benefits,
+        )
+        subscription.status = status
+
+        # then
+        session.expunge_all()
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+
+        enqueue_job_mock.assert_has_calls(
+            [
+                call(
+                    "benefit.enqueue_benefits_grants",
+                    task="grant",
+                    customer_id=subscription.customer_id,
+                    product_id=product.id,
+                    subscription_id=subscription.id,
+                    delay=None,
+                )
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            SubscriptionStatus.past_due,
+            SubscriptionStatus.canceled,
+            SubscriptionStatus.unpaid,
+        ],
+    )
+    async def test_canceled_subscription(
+        self,
+        status: SubscriptionStatus,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        benefits: list[Benefit],
+        subscription: Subscription,
+    ) -> None:
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        product = await set_product_benefits(
+            save_fixture,
+            product=product,
+            benefits=benefits,
+        )
+        subscription.status = status
+
+        # then
+        session.expunge_all()
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+
+        enqueue_job_mock.assert_has_calls(
+            [
+                call(
+                    "benefit.enqueue_benefits_grants",
+                    task="revoke",
+                    customer_id=subscription.customer_id,
+                    product_id=product.id,
+                    subscription_id=subscription.id,
+                    delay=None,
+                )
+            ]
+        )
+
+    async def test_seat_based_product_skips_benefits(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+    ) -> None:
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+
+        customer = await create_customer(save_fixture, organization=organization)
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+            status=SubscriptionStatus.active,
+        )
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+
+        enqueue_job_mock.assert_not_called()
+
+    async def test_non_seat_based_product_grants_benefits(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+    ) -> None:
+        from tests.fixtures.random_objects import create_customer
+
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        customer = await create_customer(save_fixture, organization=organization)
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.active,
+        )
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+
+        enqueue_job_mock.assert_called_once_with(
+            "benefit.enqueue_benefits_grants",
+            task="grant",
+            customer_id=customer.id,
+            product_id=product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+
+@pytest.mark.asyncio
+class TestUpdateProductBenefitsGrants:
+    async def test_valid(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        product: Product,
+        product_second: Product,
+    ) -> None:
+        subscription_1 = await create_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription_2 = await create_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        await create_subscription(
+            save_fixture,
+            product=product_second,
+            customer=customer,
+        )
+
+        # then
+        session.expunge_all()
+
+        await subscription_service.update_product_benefits_grants(session, product)
+
+        enqueue_calls = [
+            call
+            for call in enqueue_job_mock.call_args_list
+            if call.args[0] == "subscription.enqueue_benefits_grants"
+        ]
+        assert len(enqueue_calls) == 2
+        actual_ids = {call.args[1] for call in enqueue_calls}
+        expected_ids = {subscription_1.id, subscription_2.id}
+        assert actual_ids == expected_ids
+
+
+@pytest.mark.asyncio
+class TestList:
+    @pytest.mark.auth
+    async def test_user_not_organization_member(
+        self,
+        auth_subject: AuthSubject[User],
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            started_at=datetime(2023, 1, 1),
+            ended_at=datetime(2023, 6, 15),
+        )
+
+        # then
+        session.expunge_all()
+
+        results, count = await subscription_service.list(
+            session, auth_subject, pagination=PaginationParams(1, 10)
+        )
+
+        assert len(results) == 0
+        assert count == 0
+
+    @pytest.mark.auth
+    async def test_user_organization_member(
+        self,
+        auth_subject: AuthSubject[User],
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        user_organization: UserOrganization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            started_at=datetime(2023, 1, 1),
+            ended_at=datetime(2023, 6, 15),
+        )
+
+        # then
+        session.expunge_all()
+
+        results, count = await subscription_service.list(
+            session, auth_subject, pagination=PaginationParams(1, 10)
+        )
+
+        assert len(results) == 1
+        assert count == 1
+
+    @pytest.mark.auth(AuthSubjectFixture(subject="organization"))
+    async def test_organization(
+        self,
+        auth_subject: AuthSubject[Organization],
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            started_at=datetime(2023, 1, 1),
+            ended_at=datetime(2023, 6, 15),
+        )
+
+        # then
+        session.expunge_all()
+
+        results, count = await subscription_service.list(
+            session, auth_subject, pagination=PaginationParams(1, 10)
+        )
+
+        assert len(results) == 1
+        assert count == 1
+
+    @pytest.mark.auth
+    async def test_metadata_filter(
+        self,
+        auth_subject: AuthSubject[Organization],
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        user_organization: UserOrganization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription_1 = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            user_metadata={"reference_id": "ABC"},
+        )
+        subscription_2 = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            user_metadata={"reference_id": "DEF"},
+        )
+        await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            user_metadata={"reference_id": "GHI"},
+        )
+
+        # then
+        session.expunge_all()
+
+        results, count = await subscription_service.list(
+            session,
+            auth_subject,
+            pagination=PaginationParams(1, 10),
+            metadata={"reference_id": ["ABC", "DEF"]},
+        )
+
+        assert len(results) == 2
+        assert count == 2
+
+        assert subscription_1 in results
+        assert subscription_2 in results
+
+
+@pytest.mark.asyncio
+class TestUpdate:
+    async def test_product_update_prorate(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(product_id=new_product.id),
+            )
+
+        assert updated.product == new_product
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_product_update_invoice(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    product_id=new_product.id,
+                    proration_behavior=SubscriptionProrationBehavior.invoice,
+                ),
+            )
+
+        assert updated.product == new_product
+        await assert_order_exists(session, subscription)
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_discount_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        discount_percentage_50: Discount,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(discount_id=discount_percentage_50.id),
+            )
+
+        assert updated.discount == discount_percentage_50
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_trial_update_extends(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+        )
+        initial_trial_end = subscription.trial_end
+        assert initial_trial_end is not None
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    trial_end=initial_trial_end + timedelta(days=7),
+                ),
+            )
+
+        assert updated.status == SubscriptionStatus.trialing
+        assert updated.trial_end == initial_trial_end + timedelta(days=7)
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_trial_update_ends(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+        )
+        initial_trial_end = subscription.trial_end
+        assert initial_trial_end is not None
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(trial_end="now"),
+            )
+
+        assert updated.status == SubscriptionStatus.active
+        assert updated.trial_end is not None
+        assert updated.trial_end == updated.current_period_start
+        assert updated.trial_end < initial_trial_end
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            updated.id,
+            OrderBillingReasonInternal.subscription_cycle_after_trial,
+        )
+
+    async def test_seats_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product_recurring_seat_based: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product_recurring_seat_based,
+            customer=customer,
+            seats=5,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateSeats(seats=10),
+            )
+
+        assert updated.seats == 10
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_seats_update_invoice(
+        self,
+        session: AsyncSession,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product_recurring_seat_based: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        trigger_payment_mock = mocker.patch.object(
+            order_service,
+            "trigger_payment",
+            new_callable=AsyncMock,
+        )
+
+        payment_method = await create_payment_method(save_fixture, customer=customer)
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product_recurring_seat_based,
+            customer=customer,
+            seats=5,
+            payment_method=payment_method,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateSeats(
+                    seats=10, proration_behavior=SubscriptionProrationBehavior.invoice
+                ),
+            )
+
+        assert updated.seats == 10
+        await assert_order_exists(session, subscription)
+        trigger_payment_mock.assert_awaited_once()
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_billing_period_end_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        initial_period_end = subscription.current_period_end
+        assert initial_period_end is not None
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBillingPeriod(
+                    current_billing_period_end=initial_period_end + timedelta(days=7)
+                ),
+            )
+
+        assert updated.current_period_end == initial_period_end + timedelta(days=7)
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_combined_update_product_discount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        discount_percentage_50: Discount,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    product_id=new_product.id, discount_id=discount_percentage_50.id
+                ),
+            )
+
+        assert updated.product == new_product
+        assert updated.discount == discount_percentage_50
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(updated.id)
+        assert event.user_metadata["product_id"] == str(new_product.id)
+        assert event.user_metadata["discount_id"] == str(discount_percentage_50.id)
+
+    async def test_combined_update_product_discount_next_period(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        discount_percentage_50: Discount,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    product_id=new_product.id,
+                    discount_id=discount_percentage_50.id,
+                    proration_behavior=SubscriptionProrationBehavior.next_period,
+                ),
+            )
+
+        assert updated.product == product
+        assert updated.discount is None
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                updated.id
+            )
+        )
+        assert subscription_update is not None
+        assert subscription_update.product_id == new_product.id
+        assert subscription_update.discount_id == discount_percentage_50.id
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_combined_update_product_trial_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    product_id=new_product.id, trial_end="now"
+                ),
+            )
+
+        assert updated.product == new_product
+        assert updated.active
+
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            updated.id,
+            OrderBillingReasonInternal.subscription_cycle_after_trial,
+        )
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    async def test_product_and_discount_update_with_discount_for_new_product(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        # Create a discount that is only applicable to a new product
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+        discount_for_new_product = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=5_000,
+            duration=DiscountDuration.once,
+            organization=organization,
+            code="DISCOUNT_FOR_NEW_PRODUCT",
+            products=[new_product],
+        )
+
+        # Create a subscription with the original product (no discount)
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        # Update both product and discount in a single request
+        # The discount should be validated against the new product, not the old one
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update(
+                session,
+                ctx,
+                subscription,
+                update=SubscriptionUpdateBase(
+                    product_id=new_product.id,
+                    discount_id=discount_for_new_product.id,
+                ),
+            )
+
+        assert updated.product == new_product
+        assert updated.discount == discount_for_new_product
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+
+@pytest.mark.asyncio
+class TestUpdateProduct:
+    async def test_trial_to_equal_trial_succeeds(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=1,
+        )
+        original_trial_end = subscription.trial_end
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=1,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session, ctx, subscription, product_id=new_product.id
+            )
+
+        assert updated.product == new_product
+        assert updated.status == SubscriptionStatus.trialing
+        assert updated.trial_end == original_trial_end
+        assert updated.current_period_end == original_trial_end
+
+    async def test_trial_to_longer_trial_extends(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+        )
+        trial_start = subscription.trial_start
+        assert trial_start is not None
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=14,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session, ctx, subscription, product_id=new_product.id
+            )
+
+        expected_trial_end = TrialInterval.day.get_end(trial_start, 14)
+        assert updated.product == new_product
+        assert updated.status == SubscriptionStatus.trialing
+        assert updated.trial_end == expected_trial_end
+        assert updated.current_period_end == expected_trial_end
+
+    async def test_trial_to_shorter_trial_with_remaining_time_succeeds(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        trial_creation_time = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+        with freezegun.freeze_time(trial_creation_time):
+            subscription = await create_trialing_subscription(
+                save_fixture,
+                product=product,
+                customer=customer,
+                trial_interval=TrialInterval.day,
+                trial_interval_count=30,
+            )
+        trial_start = subscription.trial_start
+        assert trial_start is not None
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+        )
+
+        with freezegun.freeze_time(trial_creation_time + timedelta(days=1)):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                updated = await subscription_service.update_product(
+                    session, ctx, subscription, product_id=new_product.id
+                )
+
+        expected_trial_end = TrialInterval.day.get_end(trial_start, 7)
+        assert updated.product == new_product
+        assert updated.status == SubscriptionStatus.trialing
+        assert updated.trial_end == expected_trial_end
+        assert updated.current_period_end == expected_trial_end
+
+    async def test_trial_to_shorter_trial_already_elapsed_ends_trial(
+        self,
+        enqueue_job_mock: MagicMock,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        trial_creation_time = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+        with freezegun.freeze_time(trial_creation_time):
+            subscription = await create_trialing_subscription(
+                save_fixture,
+                product=product,
+                customer=customer,
+                trial_interval=TrialInterval.day,
+                trial_interval_count=30,
+            )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            trial_interval=TrialInterval.day,
+            trial_interval_count=7,
+        )
+
+        change_time = trial_creation_time + timedelta(days=10)
+        with freezegun.freeze_time(change_time):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                updated = await subscription_service.update_product(
+                    session, ctx, subscription, product_id=new_product.id
+                )
+
+        assert updated.product == new_product
+        assert updated.status == SubscriptionStatus.active
+        assert updated.trial_end == change_time
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            updated.id,
+            OrderBillingReasonInternal.subscription_cycle_after_trial,
+        )
+
+    async def test_trial_to_no_trial_product_ends_trial(
+        self,
+        enqueue_job_mock: MagicMock,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=1,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session, ctx, subscription, product_id=new_product.id
+            )
+
+        assert updated.product == new_product
+        assert updated.status == SubscriptionStatus.active
+        enqueue_job_mock.assert_any_call(
+            "order.create_subscription_order",
+            updated.id,
+            OrderBillingReasonInternal.subscription_cycle_after_trial,
+        )
+
+    async def test_trial_product_change_skips_proration_billing(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        create_subscription_update_order_mock = mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        subscription = await create_trialing_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=1,
+        )
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            trial_interval=TrialInterval.month,
+            trial_interval_count=2,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=new_product.id,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+
+        create_subscription_update_order_mock.assert_not_called()
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        proration_entries = [
+            entry
+            for entry in billing_entries
+            if entry.type == BillingEntryType.proration
+        ]
+        assert proration_entries == []
+
+    async def test_meters(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        meter: Meter,
+        product_recurring_fixed_and_metered: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product_recurring_fixed_and_metered, customer=customer
+        )
+        assert len(subscription.meters) == 1
+        subscription_meter = subscription.meters[0]
+        assert subscription_meter.meter == meter
+        assert subscription_meter.subscription == subscription
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            # Same meter, but the price comes after the fixed price
+            # It's important to test that the order of prices does not matter
+            prices=[(3000, "usd"), (meter, Decimal(50), None, "usd")],
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=new_product.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        assert updated_subscription.product == new_product
+        assert len(updated_subscription.meters) == 1
+        updated_subscription_meter = updated_subscription.meters[0]
+        assert updated_subscription_meter.meter == meter
+        assert updated_subscription_meter.subscription == updated_subscription
+
+    async def test_update_to_metered_only_product(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        meter: Meter,
+        product: Product,  # This is a product with fixed pricing
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Create a subscription with the initial product (which has fixed prices)
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        await save_fixture(subscription)
+
+        # Create a new product that only has metered prices (no static/fixed prices)
+        metered_only_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[(meter, Decimal(100), None, "usd")],
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=metered_only_product.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+
+        assert updated_subscription.product == metered_only_product
+
+    async def test_seat_to_seat_product_change_invoice(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        enqueue_job_mock: MagicMock,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        create_subscription_update_order_mock = mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        old_seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        new_seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2000, "usd")],
+        )
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=old_seat_product,
+            customer=customer,
+            seats=3,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=new_seat_product.id,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+
+        assert updated_subscription.product == new_seat_product
+        create_subscription_update_order_mock.assert_called_once()
+
+    async def test_seat_to_seat_product_change_resyncs_claimed_seat_benefits(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        old_seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        new_seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2000, "usd")],
+        )
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=old_seat_product,
+            customer=customer,
+            seats=3,
+        )
+
+        seat_holder = await create_customer(
+            save_fixture, organization=organization, email="member@test.com"
+        )
+        await create_customer_seat(
+            save_fixture,
+            subscription=subscription,
+            customer=seat_holder,
+            status=SeatStatus.claimed,
+            claimed_at=utc_now(),
+        )
+        # Pending and revoked seats should be ignored
+        await create_customer_seat(save_fixture, subscription=subscription)
+        await create_customer_seat(
+            save_fixture,
+            subscription=subscription,
+            status=SeatStatus.revoked,
+            revoked_at=utc_now(),
+        )
+
+        enqueue_job_mock = mocker.patch("polar.customer_seat.service.enqueue_job")
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=new_seat_product.id,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+
+        benefit_grant_calls = [
+            c
+            for c in enqueue_job_mock.call_args_list
+            if c.args and c.args[0] == "benefit.enqueue_benefits_grants"
+        ]
+        assert len(benefit_grant_calls) == 1
+        call_kwargs = benefit_grant_calls[0].kwargs
+        assert call_kwargs["task"] == "grant"
+        assert call_kwargs["customer_id"] == seat_holder.id
+        assert call_kwargs["product_id"] == new_seat_product.id
+        assert call_kwargs["subscription_id"] == subscription.id
+
+    async def test_unavailable_currency(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        customer: Customer,
+        organization: Organization,
+        webhook_service_send_mock: MagicMock,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="eur",
+        )
+        assert len(subscription.prices) == 1
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_product(
+                    session,
+                    ctx,
+                    subscription,
+                    product_id=product.id,
+                    proration_behavior=SubscriptionProrationBehavior.prorate,
+                )
+
+        webhook_service_send_mock.assert_not_called()
+
+    async def test_available_currency(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="usd",
+        )
+        assert len(subscription.prices) == 1
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+
+        assert updated_subscription.product == product
+        assert len(updated_subscription.prices) == 1
+        price = updated_subscription.prices[0]
+        assert price.price_currency == "usd"
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["product_id"] == str(product.id)
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.prorate
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_seat_based_to_fixed_not_allowed(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 10000, "usd")],
+        )
+        fixed_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[(20000, "usd")],
+        )
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=seat_product,
+            customer=customer,
+            seats=2,
+        )
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_product(
+                    session,
+                    ctx,
+                    subscription,
+                    product_id=fixed_product.id,
+                )
+
+    async def test_upgrade_from_legacy_recurring_product_to_new_recurring_product(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        legacy_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=None,
+            prices=[],
+        )
+        legacy_price = await create_legacy_recurring_product_price(
+            save_fixture,
+            amount_type=ProductPriceAmountType.fixed,
+            product=legacy_product,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            amount=1000,
+        )
+        legacy_product.prices.append(legacy_price)
+        legacy_product.all_prices.append(legacy_price)
+        await save_fixture(legacy_product)
+
+        new_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[(2000, "usd")],
+        )
+
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=legacy_product,
+            customer=customer,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=new_product.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+
+        assert updated_subscription.product == new_product
+
+    async def test_next_period_behavior_new_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="usd",
+        )
+        assert len(subscription.prices) == 1
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+
+        assert updated_subscription.product == product_recurring_multiple_currencies
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["product_id"] == str(product.id)
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.next_period
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert subscription_update is not None
+        assert subscription_update.product_id == product.id
+        assert subscription_update.applied_at is None
+        assert subscription_update.applies_at == subscription.current_period_end
+
+    async def test_next_period_behavior_existing_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        product_second: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="usd",
+        )
+        assert len(subscription.prices) == 1
+
+        subscription_update, _ = generate_subscription_update(
+            subscription, SubscriptionProrationBehavior.prorate, product=product
+        )
+        await save_fixture(subscription_update)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_second.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+
+        assert updated_subscription.product == product_recurring_multiple_currencies
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["product_id"] == str(product_second.id)
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.next_period
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert updated_subscription_update is not None
+        assert updated_subscription_update.id == subscription_update.id
+        assert updated_subscription_update.applied_at is None
+        assert updated_subscription_update.product_id == product_second.id
+        assert subscription_update.applies_at == subscription.current_period_end
+
+    async def test_proration_behavior_deletes_existing_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        product_second: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="usd",
+        )
+        assert len(subscription.prices) == 1
+
+        subscription_update, _ = generate_subscription_update(
+            subscription, SubscriptionProrationBehavior.prorate, product=product
+        )
+        await save_fixture(subscription_update)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_second.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+
+        assert updated_subscription.product == product_second
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert updated_subscription_update is None
+
+    async def test_next_period_behavior_changed_current_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_recurring_multiple_currencies: Product,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        current_period_start = utc_now()
+        # Period end different than the real one, simulates a manual change of the subscription period end
+        current_period_end = current_period_start + timedelta(days=10)
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product_recurring_multiple_currencies,
+            customer=customer,
+            currency="usd",
+            current_period_start=current_period_start,
+            current_period_end=current_period_end,
+        )
+        assert len(subscription.prices) == 1
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+
+        assert updated_subscription.product == product_recurring_multiple_currencies
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["product_id"] == str(product.id)
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.next_period
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert subscription_update is not None
+        assert subscription_update.product_id == product.id
+        assert subscription_update.applied_at is None
+        assert subscription_update.applies_at == subscription.current_period_end
+        assert subscription_update.new_cycle_start == current_period_start
+        assert subscription_update.new_cycle_end == current_period_end
+
+    async def test_next_period_behavior_existing_seats_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # #11129: a scheduled seat change must merge with — not be
+        # overwritten by — a subsequent scheduled product change.
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=8,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        assert pending.product_id == product_b.id
+        assert pending.seats == 8
+
+    async def test_non_seat_to_seat_upgrade_succeeds(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+        organization.feature_settings = {
+            **organization.feature_settings,
+            "seat_based_pricing_enabled": True,
+        }
+        await save_fixture(organization)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        seat_price = ProductPriceSeatUnit(
+            price_currency=PresentmentCurrency.usd,
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 1, "max_seats": None, "price_per_seat": 1500},
+                ]
+            },
+            product=seat_product,
+        )
+        await save_fixture(seat_price)
+        seat_product.prices.append(seat_price)
+        await save_fixture(seat_product)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=seat_product.id,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+
+        assert updated.product == seat_product
+        assert updated.seats == 1
+
+        seat_repository = CustomerSeatRepository.from_session(session)
+        seats = await seat_repository.list_by_subscription_id(updated.id)
+        claimed = [s for s in seats if s.status == SeatStatus.claimed]
+        assert len(claimed) == 1
+        assert claimed[0].customer_id == customer.id
+
+    async def test_non_seat_to_seat_upgrade_promotes_customer_to_team(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+        organization.feature_settings = {
+            **organization.feature_settings,
+            "seat_based_pricing_enabled": True,
+        }
+        await save_fixture(organization)
+
+        customer.type = CustomerType.individual
+        await save_fixture(customer)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=seat_product.id,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+
+        await session.refresh(updated.customer)
+        assert updated.customer.type == CustomerType.team
+
+    async def test_non_seat_to_seat_upgrade_generates_seat_debit_proration(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+        organization.feature_settings = {
+            **organization.feature_settings,
+            "seat_based_pricing_enabled": True,
+        }
+        await save_fixture(organization)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2000, "usd")],
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=seat_product.id,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repository.get_pending_by_subscription(updated.id)
+        seat_price_id = next(
+            spp.product_price_id
+            for spp in updated.subscription_product_prices
+            if spp.product_price.amount_type == ProductPriceAmountType.seat_based
+        )
+        seat_debits = [
+            e
+            for e in entries
+            if e.product_price_id == seat_price_id
+            and e.direction == BillingEntryDirection.debit
+            and e.type == BillingEntryType.proration
+        ]
+        assert len(seat_debits) == 1
+        assert seat_debits[0].amount is not None
+        assert seat_debits[0].amount > 0
+
+    async def test_non_seat_to_seat_upgrade_rejects_next_period(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        product: Product,
+    ) -> None:
+        organization.feature_settings = {
+            **organization.feature_settings,
+            "seat_based_pricing_enabled": True,
+        }
+        await save_fixture(organization)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        seat_product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_product(
+                    session,
+                    ctx,
+                    subscription,
+                    product_id=seat_product.id,
+                    proration_behavior=SubscriptionProrationBehavior.next_period,
+                )
+
+        errors = exc_info.value.errors()
+        assert any(
+            error["loc"] == ("body", "proration_behavior")
+            and "next_period" in error["msg"]
+            for error in errors
+        )
+
+
+@pytest.mark.asyncio
+class TestUpdateDiscount:
+    async def test_not_existing_discount(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        locker: Locker,
+        product: Product,
+        customer: Customer,
+        discount_percentage_50: Discount,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount_percentage_50,
+        )
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_discount(
+                    session, ctx, subscription, discount=uuid.uuid4()
+                )
+
+    async def test_same_discount(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        discount_percentage_50: Discount,
+        discount_percentage_100: Discount,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount_percentage_50,
+        )
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_discount(
+                    session, ctx, subscription, discount=discount_percentage_50.id
+                )
+
+    async def test_valid_unset(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        discount_percentage_50: Discount,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount_percentage_50,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            subscription = await subscription_service.update_discount(
+                session, ctx, subscription, discount="unset"
+            )
+
+        assert subscription.discount is None
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["discount_id"] is None
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_valid_added(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        discount_percentage_50: Discount,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            subscription = await subscription_service.update_discount(
+                session, ctx, subscription, discount=discount_percentage_50.id
+            )
+
+        assert subscription.discount == discount_percentage_50
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["discount_id"] == str(discount_percentage_50.id)
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_valid_modified(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        product: Product,
+        customer: Customer,
+        discount_percentage_50: Discount,
+        discount_percentage_100: Discount,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            discount=discount_percentage_50,
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            subscription = await subscription_service.update_discount(
+                session, ctx, subscription, discount=discount_percentage_100.id
+            )
+
+        assert subscription.discount == discount_percentage_100
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["discount_id"] == str(discount_percentage_100.id)
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_fixed_discount_incompatible_currency(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.fixed,
+            amounts={"eur": 1000},
+            duration=DiscountDuration.once,
+            organization=organization,
+        )
+
+        with pytest.raises(PolarRequestValidationError):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_discount(
+                    session, ctx, subscription, discount=discount.id
+                )
+
+
+@pytest.mark.asyncio
+class TestUpdateTrial:
+    async def test_trialing_subscription_ending_now(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        assert subscription.trial_end is not None
+        original_trial_end = subscription.trial_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_trial(
+                session, ctx, subscription, trial_end="now"
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.active
+        assert updated_subscription.trial_end is not None
+        assert (
+            updated_subscription.trial_end == updated_subscription.current_period_start
+        )
+        assert updated_subscription.trial_end < original_trial_end
+
+    async def test_trialing_subscription_extending(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+        subscription_hooks: Hooks,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        assert subscription.trial_end is not None
+        original_trial_end = subscription.trial_end
+
+        new_trial_end = original_trial_end + timedelta(days=30)
+
+        reset_hooks(subscription_hooks)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_trial(
+                session, ctx, subscription, trial_end=new_trial_end
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.trialing
+        assert updated_subscription.current_period_end == new_trial_end
+        assert updated_subscription.trial_end == new_trial_end
+        assert updated_subscription.trial_end is not None
+        assert updated_subscription.trial_end > original_trial_end
+
+        # Verify that the webhook was triggered
+        assert_hooks_called_once(subscription_hooks, {"updated"})
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["trial_end"] == new_trial_end.isoformat()
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_active_subscription_ending_now_validation_error(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_trial(
+                    session, ctx, subscription, trial_end="now"
+                )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["type"] == "value_error"
+        assert errors[0]["loc"] == ("body", "trial_end")
+        assert "not currently trialing" in errors[0]["msg"]
+
+    async def test_active_subscription_adding_trial(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        assert subscription.current_period_end is not None
+
+        trial_end = subscription.current_period_end + timedelta(days=14)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_trial(
+                session, ctx, subscription, trial_end=trial_end
+            )
+
+        assert updated_subscription.status == SubscriptionStatus.trialing
+        assert updated_subscription.trial_end == trial_end
+        assert updated_subscription.current_period_end == trial_end
+        assert updated_subscription.trialing
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["trial_end"] == trial_end.isoformat()
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_active_subscription_adding_trial_before_current_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        assert subscription.current_period_end is not None
+        trial_end_before_period = subscription.current_period_end - timedelta(days=1)
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_trial(
+                    session, ctx, subscription, trial_end=trial_end_before_period
+                )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["type"] == "value_error"
+        assert errors[0]["loc"] == ("body", "trial_end")
+        assert "Trial end must be after the current period end" in errors[0]["msg"]
+
+    async def test_seat_based_trialing_subscription_extending(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Trialing seat-based subscription
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.trialing,
+            trial_start=utc_now(),
+            trial_end=utc_now() + timedelta(days=14),
+            seats=5,
+        )
+
+        original_trial_end = subscription.trial_end
+        assert original_trial_end is not None
+        new_trial_end = original_trial_end + timedelta(days=30)
+
+        # When: Extend trial
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.update_trial(
+                session, ctx, subscription, trial_end=new_trial_end
+            )
+
+        # Then: Trial extended, seats preserved
+        assert updated_subscription.status == SubscriptionStatus.trialing
+        assert updated_subscription.trial_end == new_trial_end
+        assert updated_subscription.current_period_end == new_trial_end
+        assert updated_subscription.seats == 5
+        assert updated_subscription.amount == 5000
+
+    async def test_update_trial_end_now_with_pending_update_keeps_period_start_in_past(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_second: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        assert subscription.trial_end is not None
+        original_trial_end = subscription.trial_end
+
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.next_period,
+            product=product_second,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        assert subscription_update.new_cycle_end == original_trial_end
+
+        time_before_update = utc_now()
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_trial(
+                session, ctx, subscription, trial_end="now"
+            )
+        time_after_update = utc_now()
+
+        assert subscription.current_period_start < original_trial_end
+        assert time_before_update <= subscription.current_period_start
+        assert subscription.current_period_start <= time_after_update
+
+    async def test_update_trial_end_extended_with_pending_update_keeps_correct_period_start(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_second: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_trialing_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        assert subscription.trial_end is not None
+        original_trial_end = subscription.trial_end
+        new_trial_end = original_trial_end + timedelta(days=30)
+
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.next_period,
+            product=product_second,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        assert subscription_update.new_cycle_end == original_trial_end
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_trial(
+                session, ctx, subscription, trial_end=new_trial_end
+            )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.cycle(
+                session, ctx, subscription
+            )
+
+        assert updated_subscription.current_period_start == new_trial_end
+
+
+@pytest.mark.asyncio
+async def test_send_past_due_email(
+    mocker: MockerFixture,
+    save_fixture: SaveFixture,
+    session: AsyncSession,
+    product: Product,
+    customer: Customer,
+) -> None:
+    subscription = await create_subscription(
+        save_fixture, product=product, customer=customer
+    )
+
+    await subscription_service.send_past_due_email(session, subscription)
+
+
+@pytest.mark.asyncio
+class TestMarkPastDue:
+    """Test subscription service dunning functionality"""
+
+    @freeze_time("2024-01-01 12:00:00")
+    async def test_mark_past_due(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription: Subscription,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+        # Given
+        subscription.status = SubscriptionStatus.active
+        await save_fixture(subscription)
+
+        # When
+        result_subscription = await subscription_service.mark_past_due(
+            session, subscription
+        )
+
+        # Then
+        assert result_subscription.status == SubscriptionStatus.past_due
+        enqueue_job_mock.assert_any_call(
+            "benefit.enqueue_benefits_grants",
+            task="revoke",
+            customer_id=subscription.customer.id,
+            product_id=subscription.product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+    @freeze_time("2024-01-01 12:00:00")
+    async def test_mark_past_due_sends_email(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription: Subscription,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+        # Given
+        subscription.status = SubscriptionStatus.active
+        await save_fixture(subscription)
+
+        send_past_due_email_mock = mocker.patch.object(
+            subscription_service, "send_past_due_email"
+        )
+
+        # When
+        result_subscription = await subscription_service.mark_past_due(
+            session, subscription
+        )
+
+        # Then
+        assert result_subscription.status == SubscriptionStatus.past_due
+        send_past_due_email_mock.assert_called_once_with(session, subscription)
+
+    @freeze_time("2024-01-01 12:00:00")
+    async def test_mark_past_due_skips_ended_subscription(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription: Subscription,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+        # Given
+        subscription.status = SubscriptionStatus.canceled
+        subscription.ended_at = utc_now()
+        await save_fixture(subscription)
+
+        # When
+        result_subscription = await subscription_service.mark_past_due(
+            session, subscription
+        )
+
+        # Then
+        assert result_subscription.status == SubscriptionStatus.canceled
+        enqueue_job_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestMarkActive:
+    async def test_recovery_re_grants_benefits(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        subscription: Subscription,
+        enqueue_job_mock: MagicMock,
+    ) -> None:
+        # Given
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now()
+        await save_fixture(subscription)
+
+        # When
+        result_subscription = await subscription_service.mark_active(
+            session, subscription
+        )
+
+        # Then
+        assert result_subscription.status == SubscriptionStatus.active
+        enqueue_job_mock.assert_any_call(
+            "benefit.enqueue_benefits_grants",
+            task="grant",
+            customer_id=subscription.customer.id,
+            product_id=subscription.product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+
+@pytest.mark.asyncio
+class TestUpdatePaymentMethodFromRetry:
+    async def test_existing_method(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        product: Product,
+    ) -> None:
+        old_payment_method = PaymentMethod(
+            processor=PaymentProcessor.stripe,
+            processor_id="pm_old",
+            type="card",
+            customer=customer,
+        )
+        await save_fixture(old_payment_method)
+
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.payment_method = old_payment_method
+        await save_fixture(subscription)
+
+        # New payment method from retry
+        new_payment_method = PaymentMethod(
+            processor=PaymentProcessor.stripe,
+            processor_id="pm_new",
+            type="card",
+            customer=customer,
+        )
+        await save_fixture(new_payment_method)
+
+        # When
+        updated_subscription = (
+            await subscription_service.update_payment_method_from_retry(
+                session, subscription, new_payment_method
+            )
+        )
+
+        # But: Local subscription record is still updated
+        assert updated_subscription.payment_method == new_payment_method
+
+    async def test_subscription_without_payment_method(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        product: Product,
+    ) -> None:
+        # Given: Subscription without payment method
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        subscription.payment_method = None
+        await save_fixture(subscription)
+
+        # New payment method from retry
+        new_payment_method = PaymentMethod(
+            processor=PaymentProcessor.stripe,
+            processor_id="pm_new",
+            type="card",
+            customer=customer,
+        )
+        await save_fixture(new_payment_method)
+
+        # When
+        updated_subscription = (
+            await subscription_service.update_payment_method_from_retry(
+                session, subscription, new_payment_method
+            )
+        )
+
+        # And: Local subscription record is updated
+        assert updated_subscription.payment_method == new_payment_method
+
+
+@pytest.mark.asyncio
+class TestUpdateSeats:
+    async def test_seat_increase_same_tier(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with 5 seats at $10/seat = $50
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],  # $10 per seat
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        assert subscription.seats == 5
+        assert subscription.amount == 5000
+
+        # When: Increase to 10 seats
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Seats and amount updated
+        assert updated.seats == 10
+        assert updated.amount == 10000
+
+        # And: Proration entry created
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 1
+        entry = proration_entries[0]
+        assert entry.direction == BillingEntryDirection.debit
+        assert entry.amount is not None
+        assert entry.amount > 0
+
+    async def test_seat_increase_tier_change(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Product with tiered pricing
+        # Tier 1: 1-10 seats at $10/seat
+        # Tier 2: 11-50 seats at $8/seat
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        seat_price = ProductPriceSeatUnit(
+            price_currency=PresentmentCurrency.usd,
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 1, "max_seats": 10, "price_per_seat": 1000},
+                    {"min_seats": 11, "max_seats": None, "price_per_seat": 800},
+                ]
+            },
+            product=product,
+        )
+        await save_fixture(seat_price)
+        product.prices.append(seat_price)
+        await save_fixture(product)
+
+        # Subscription with 5 seats = 5 * $10 = $50
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        assert subscription.amount == 5000
+
+        # When: Increase to 15 seats (crosses to tier 2)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=15,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Amount = 15 * $8 = $120 (tier 2 pricing)
+        assert updated.seats == 15
+        assert updated.amount == 12000
+
+    async def test_seat_decrease_blocked_by_assignments(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with 10 seats, 7 assigned
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=10,
+        )
+
+        # Create 7 assigned seats (mix of claimed and pending)
+        for i in range(5):
+            await create_customer_seat(
+                save_fixture,
+                subscription=subscription,
+                status=SeatStatus.claimed,
+                customer=await create_customer(
+                    save_fixture,
+                    organization=organization,
+                    email=f"customer-{i}@example.com",
+                ),
+            )
+        for i in range(2):
+            await create_customer_seat(
+                save_fixture,
+                subscription=subscription,
+                status=SeatStatus.pending,
+            )
+
+        # When: Try to decrease to 5 seats
+        # Then: Raises error
+        with pytest.raises(SeatsAlreadyAssigned) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=5
+                )
+
+        assert exc_info.value.assigned_count == 7
+        assert exc_info.value.requested_seats == 5
+
+    async def test_seat_decrease_successful(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with 10 seats, 3 assigned
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=10,
+        )
+
+        # Create only 3 assigned seats
+        for i in range(3):
+            await create_customer_seat(
+                save_fixture,
+                subscription=subscription,
+                status=SeatStatus.claimed,
+                customer=await create_customer(
+                    save_fixture,
+                    organization=organization,
+                    email=f"customer-{i}@example.com",
+                ),
+            )
+
+        # When: Decrease to 5 seats (above assigned count)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=5,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Successfully updated
+        assert updated.seats == 5
+        assert updated.amount == 5000
+
+        # And: Credit entry created
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        credit_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_decrease
+        ]
+        assert len(credit_entries) == 1
+        entry = credit_entries[0]
+        assert entry.direction == BillingEntryDirection.credit
+        assert entry.amount is not None
+        assert entry.amount > 0
+
+    async def test_below_minimum_seats(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Product with minimum 1 seat
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Try to set seats=0
+        # Then: Raises error
+        with pytest.raises(BelowMinimumSeats) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=0
+                )
+
+        assert exc_info.value.minimum_seats == 1
+        assert exc_info.value.requested_seats == 0
+
+    async def test_below_custom_minimum_seats(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Product with custom minimum of 3 seats (from tier's min_seats)
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        seat_price = ProductPriceSeatUnit(
+            price_currency=PresentmentCurrency.usd,
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 3, "max_seats": None, "price_per_seat": 1000},
+                ],
+            },
+            product=product,
+        )
+        await save_fixture(seat_price)
+        product.prices.append(seat_price)
+        await save_fixture(product)
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Try to set seats below custom minimum
+        with pytest.raises(BelowMinimumSeats) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=2
+                )
+
+        assert exc_info.value.minimum_seats == 3
+        assert exc_info.value.requested_seats == 2
+
+    async def test_above_maximum_seats(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Product with maximum 10 seats (from tier's max_seats)
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        seat_price = ProductPriceSeatUnit(
+            price_currency=PresentmentCurrency.usd,
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 1, "max_seats": 10, "price_per_seat": 1000},
+                ],
+            },
+            product=product,
+        )
+        await save_fixture(seat_price)
+        product.prices.append(seat_price)
+        await save_fixture(product)
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Try to set seats above maximum
+        with pytest.raises(AboveMaximumSeats) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=15
+                )
+
+        assert exc_info.value.maximum_seats == 10
+        assert exc_info.value.requested_seats == 15
+
+    async def test_seats_within_custom_limits(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Product with custom limits 2-20 seats (from tier's min_seats and max_seats)
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[],
+        )
+        seat_price = ProductPriceSeatUnit(
+            price_currency=PresentmentCurrency.usd,
+            seat_tiers={
+                "tiers": [
+                    {"min_seats": 2, "max_seats": 20, "price_per_seat": 1000},
+                ],
+            },
+            product=product,
+        )
+        await save_fixture(seat_price)
+        product.prices.append(seat_price)
+        await save_fixture(product)
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Update seats within limits
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session, ctx, subscription, seats=15
+            )
+        await session.flush()
+
+        # Then: Successfully updated
+        assert updated.seats == 15
+        assert updated.amount == 15000
+
+    async def test_not_seat_based_subscription(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        product: Product,  # This is a fixed price product
+    ) -> None:
+        # Given: Subscription without seat-based pricing
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        # When: Try to update seats
+        # Then: Raises error
+        with pytest.raises(NotASeatBasedSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=10
+                )
+
+    @pytest.mark.parametrize(
+        "proration_behavior",
+        list(SubscriptionProrationBehavior),
+    )
+    async def test_unchanged_seats(
+        self,
+        proration_behavior: SubscriptionProrationBehavior,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product, customer=customer, seats=10
+        )
+
+        # When: Update with same seat count
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=proration_behavior,
+            )
+        await session.flush()
+
+        # Then: Successfully updated (no-op)
+        assert updated.seats == 10
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert subscription_update is None
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 0
+
+    async def test_unchanged_seats_no_pending_does_not_send_webhook(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        webhook_service_send_mock: AsyncMock,
+    ) -> None:
+        # Re-asserting the current seat count with no pending update to cancel
+        # is a true no-op and must not emit a `subscription.updated` webhook.
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product, customer=customer, seats=10
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        webhook_service_send_mock.assert_not_called()
+
+    async def test_unchanged_seats_clearing_pending_sends_webhook(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+        webhook_service_send_mock: AsyncMock,
+    ) -> None:
+        # Re-asserting the current seat count cancels a scheduled seat change,
+        # which is a meaningful change and must emit a `subscription.updated`
+        # webhook.
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product, customer=customer, seats=10
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=15,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+        webhook_service_send_mock.reset_mock()
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        assert_webhook_sent_once(
+            webhook_service_send_mock,
+            WebhookEventType.subscription_updated,
+            organization,
+            updated,
+        )
+
+    @pytest.mark.parametrize(
+        "proration_behavior",
+        [
+            SubscriptionProrationBehavior.prorate,
+            SubscriptionProrationBehavior.invoice,
+        ],
+    )
+    async def test_trialing_subscription(
+        self,
+        proration_behavior: SubscriptionProrationBehavior,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Trialing subscription
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        # Create using create_subscription directly to set seats
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.trialing,
+            trial_start=utc_now(),
+            trial_end=utc_now() + timedelta(days=30),
+            seats=5,
+        )
+
+        # When: Update seats during trial
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=proration_behavior,
+            )
+        await session.flush()
+
+        # Then: Successfully updated
+        assert updated.seats == 10
+        assert updated.amount == 10000
+
+        # And: No proration entry created (no billing during trial)
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        assert len(entries) == 0
+
+    async def test_canceled_subscription(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Canceled subscription
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        # Create using create_subscription directly to set seats
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.canceled,
+            cancel_at_period_end=True,
+            seats=5,
+        )
+
+        # When: Try to update seats
+        # Then: Raises error
+        with pytest.raises(AlreadyCanceledSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session, ctx, subscription, seats=10
+                )
+
+    @pytest.mark.parametrize(
+        ("initial", "new"),
+        [
+            (5, 10),  # Increase seats
+            (10, 5),  # Decrease seats
+        ],
+    )
+    async def test_proration_invoice_behavior_success(
+        self,
+        initial: int,
+        new: int,
+        session: AsyncSession,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        create_subscription_update_order_mock = mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=initial,
+        )
+
+        # When: Update with invoice behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=new,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+        await session.flush()
+
+        # Then: Order created and paid immediately
+        create_subscription_update_order_mock.assert_awaited_once_with(
+            session, subscription
+        )
+
+    async def test_proration_invoice_behavior_failure(
+        self,
+        session: AsyncSession,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        create_subscription_update_order_mock = mocker.patch.object(
+            subscription_service,
+            "_create_subscription_update_order",
+            side_effect=PaymentFailed(PaymentFailedReason.card_error),
+        )
+
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        nested = await session.begin_nested()
+
+        # When: Update with invoice behavior
+        with pytest.raises(PaymentFailed):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_seats(
+                    session,
+                    ctx,
+                    subscription,
+                    seats=10,
+                    proration_behavior=SubscriptionProrationBehavior.invoice,
+                )
+
+        # Then: subscription is untouched
+        await nested.rollback()
+        await session.refresh(subscription)
+        assert subscription.seats == 5
+        assert subscription.amount == 5000
+
+    @pytest.mark.parametrize(
+        ("initial", "new"),
+        [
+            (5, 10),  # Increase seats
+            (10, 5),  # Decrease seats
+        ],
+    )
+    async def test_proration_reset_success(
+        self,
+        initial: int,
+        new: int,
+        session: AsyncSession,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        create_subscription_update_order_mock = mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=initial,
+            current_period_start=datetime(2025, 6, 1, tzinfo=UTC),
+            current_period_end=datetime(2025, 7, 1, tzinfo=UTC),
+        )
+
+        # When: Update with reset behavior
+        update_time = datetime(2025, 6, 16, tzinfo=UTC)
+        with freezegun.freeze_time(update_time):
+            new_anchor_day = update_time.day
+            new_period_end = subscription.recurring_interval.get_next_period(
+                update_time, new_anchor_day, subscription.recurring_interval_count
+            )
+
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                updated_subscription = await subscription_service.update_seats(
+                    session,
+                    ctx,
+                    subscription,
+                    seats=new,
+                    proration_behavior=SubscriptionProrationBehavior.reset,
+                )
+            await session.flush()
+
+            # Then: Order created and paid immediately
+            create_subscription_update_order_mock.assert_awaited_once_with(
+                session, subscription
+            )
+
+            # Then: Seats updated and cycle reset
+            assert updated_subscription.seats == new
+            assert updated_subscription.current_period_start == update_time
+            assert updated_subscription.current_period_end == new_period_end
+
+            # Then: only one debit entry for the new period (no proration for reset)
+            billing_entry_repository = BillingEntryRepository.from_session(session)
+            billing_entries = await billing_entry_repository.get_all_by_subscription(
+                subscription.id
+            )
+            assert len(billing_entries) == 1
+            billing_entry = billing_entries[0]
+            assert billing_entry.start_timestamp == update_time
+            assert billing_entry.end_timestamp == new_period_end
+            assert billing_entry.direction == BillingEntryDirection.debit
+            assert billing_entry.amount == 1000 * new
+
+    async def test_proration_prorate_behavior(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Update with prorate behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Order creation job NOT enqueued for immediate invoice
+        # (prorate means add to next invoice, not create immediately)
+        for call_args in enqueue_job_mock.call_args_list:
+            assert call_args[0][0] != "order.create_subscription_order"
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["seats"] == 10
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.prorate
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_proration_invoice_behavior_emits_event(
+        self,
+        session: AsyncSession,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        mocker.patch.object(
+            subscription_service, "_create_subscription_update_order", new=AsyncMock()
+        )
+
+        # Given: Subscription with 5 seats
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        # When: Update with invoice behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+        await session.flush()
+
+        # Then: subscription.updated event emitted with invoice proration behavior
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["seats"] == 10
+        assert (
+            event.user_metadata["proration_behavior"]
+            == SubscriptionProrationBehavior.invoice
+        )
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_no_proration_at_period_end(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription at end of period
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        # Set period end to past
+        subscription.current_period_end = utc_now() - timedelta(hours=1)
+        await save_fixture(subscription)
+
+        # When: Update seats
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Seats updated but no billing entry created
+        assert updated.seats == 10
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e
+            for e in entries
+            if e.type
+            in [
+                BillingEntryType.subscription_seats_increase,
+                BillingEntryType.subscription_seats_decrease,
+            ]
+        ]
+        assert len(proration_entries) == 0
+
+    async def test_next_period_behavior_new_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription at end of period
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        # Set period end to past
+        subscription.current_period_end = utc_now() - timedelta(hours=1)
+        await save_fixture(subscription)
+
+        # When: Update seats
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        # Then: seats not updated
+        assert updated.seats == 5
+
+        # But SubscriptionUpdate created
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert subscription_update is not None
+        assert subscription_update.seats == 10
+        assert subscription_update.applies_at == subscription.current_period_end
+
+    async def test_next_period_behavior_existing_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with existing future SubscriptionUpdate
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        future_time = utc_now() + timedelta(days=15)
+        subscription_update, _ = generate_subscription_update(
+            subscription, SubscriptionProrationBehavior.prorate, seats=8
+        )
+        await save_fixture(subscription_update)
+
+        # When: Update seats with next_period behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        # Then: seats not updated
+        assert updated.seats == 5
+
+        # Then: Existing SubscriptionUpdate updated to new seat count
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert updated_subscription_update is not None
+        assert updated_subscription_update.id == subscription_update.id
+        assert updated_subscription_update.seats == 10
+        assert subscription_update.applies_at == subscription.current_period_end
+
+    async def test_proration_behavior_deletes_existing_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription with existing future SubscriptionUpdate
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+
+        subscription_update, _ = generate_subscription_update(
+            subscription, SubscriptionProrationBehavior.prorate, seats=8
+        )
+        await save_fixture(subscription_update)
+
+        # When: Update seats with a proration behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: seats are updated
+        assert updated.seats == 10
+
+        # Then: Existing SubscriptionUpdate is deleted
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+        updated_subscription_update = (
+            await subscription_update_repository.get_unapplied_by_subscription_id(
+                subscription.id
+            )
+        )
+        assert updated_subscription_update is None
+
+    async def test_next_period_behavior_existing_product_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # #11129: scheduling a seat change on top of an already-scheduled
+        # product change must merge into one pending row, not overwrite
+        # the scheduled product.
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=8,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        assert pending.product_id == product_b.id
+        assert pending.seats == 8
+
+    async def test_proration_behavior_preserves_existing_product_update(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # #11129 headline: an immediate seat change with a pending product
+        # change must preserve the product change (not soft-delete it).
+        mocker.patch.object(
+            subscription_service,
+            "_create_subscription_update_order",
+            new=AsyncMock(),
+        )
+
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=8,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Subscription stays on A with seats applied immediately.
+        assert updated.product_id == product_a.id
+        assert updated.seats == 8
+        assert updated.amount == 8 * 1500
+
+        # Pending product change preserved; stale seats cleared.
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None, "scheduled product change was soft-deleted"
+        assert pending.product_id == product_b.id
+        assert pending.seats is None
+
+        be_repo = BillingEntryRepository.from_session(session)
+        entries = await be_repo.get_pending_by_subscription(subscription.id)
+        increase_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(increase_entries) == 1
+        assert increase_entries[0].direction == BillingEntryDirection.debit
+
+    async def test_proration_behavior_clears_seats_on_merged_pending(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Pending row already merged ({product=B, seats=8}). An immediate
+        # seat update must clear the old `seats` on the pending row AND
+        # apply the new live seat count; otherwise the cycle would reset
+        # the live count to the value still sitting on the pending row.
+        mocker.patch.object(
+            subscription_service,
+            "_create_subscription_update_order",
+            new=AsyncMock(),
+        )
+
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=8,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        merged_pending_id = pending.id
+        assert pending.seats == 8
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        assert updated.seats == 10
+        assert updated.amount == 10 * 1500
+
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        assert pending.id == merged_pending_id  # same row, not a new one
+        assert pending.product_id == product_b.id
+        assert pending.seats is None
+
+    async def test_noop_with_existing_product_update(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # No-op seat call when the pending row has only a product change
+        # must leave the pending row untouched.
+        mocker.patch.object(
+            subscription_service,
+            "_create_subscription_update_order",
+            new=AsyncMock(),
+        )
+
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=5,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        assert pending.product_id == product_b.id
+        assert pending.seats is None
+
+    async def test_noop_with_merged_existing_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # No-op seat call on a merged pending must keep the product side
+        # and clear only the stale seats field — not soft-delete the row.
+        product_a = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1500, "usd")],
+        )
+        product_b = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 2500, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture, product=product_a, customer=customer, seats=5
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_product(
+                session,
+                ctx,
+                subscription,
+                product_id=product_b.id,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=8,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        repo = SubscriptionUpdateRepository.from_session(session)
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None
+        pending_id = pending.id
+        assert pending.product_id == product_b.id
+        assert pending.seats == 8
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=5,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        pending = await repo.get_unapplied_by_subscription_id(subscription.id)
+        assert pending is not None, (
+            "no-op seats call deleted the scheduled product change"
+        )
+        assert pending.id == pending_id  # same row
+        assert pending.product_id == product_b.id
+        assert pending.seats is None
+
+    async def test_next_period_revert_to_current_clears_pending_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Reproduces customer flow:
+        # subscription has 3 seats → set pending=1 → set pending=2 →
+        # set pending=3 (= current) should clear the pending update.
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=3,
+        )
+
+        subscription_update_repository = SubscriptionUpdateRepository.from_session(
+            session
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=1,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+        pending = await subscription_update_repository.get_unapplied_by_subscription_id(
+            subscription.id
+        )
+        assert pending is not None
+        assert pending.seats == 1
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=2,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+        pending = await subscription_update_repository.get_unapplied_by_subscription_id(
+            subscription.id
+        )
+        assert pending is not None
+        assert pending.seats == 2
+
+        # Reverting to current seat count must clear the pending update
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=3,
+                proration_behavior=SubscriptionProrationBehavior.next_period,
+            )
+        await session.flush()
+
+        assert updated.seats == 3
+        assert updated.pending_update is None
+        pending = await subscription_update_repository.get_unapplied_by_subscription_id(
+            subscription.id
+        )
+        assert pending is None
+
+    async def test_seat_increase_with_fixed_discount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Mock webhook calls to avoid serialization issues with discount
+        mocker.patch.object(
+            subscription_service, "_after_subscription_updated", new=AsyncMock()
+        )
+
+        # Given: Subscription with 5 seats and $10 fixed discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],  # $10 per seat
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.fixed,
+            amounts={"usd": 1000},
+            duration=DiscountDuration.repeating,
+            organization=organization,
+            products=[product],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+            discount=discount,
+        )
+        assert subscription.seats == 5
+        # $50 (5 seats * $10) - $10 discount = $40
+        assert subscription.amount == 4000
+
+        # When: Increase to 10 seats (delta = $50)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Fixed discount does not change between old and new effective
+        # amounts, so it cancels out in the delta. The customer was already
+        # benefiting from the $10 off on the original $50, and continues to
+        # benefit from $10 off on the new $100 — the incremental charge is the
+        # full $50.
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 1
+        entry = proration_entries[0]
+        assert entry.direction == BillingEntryDirection.debit
+        assert entry.discount_amount is None
+        assert entry.discount is None
+        assert entry.amount is not None
+        assert entry.amount == 5000  # $50 in cents
+
+    async def test_seat_increase_with_percentage_discount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Mock webhook calls to avoid serialization issues with discount
+        mocker.patch.object(
+            subscription_service, "_after_subscription_updated", new=AsyncMock()
+        )
+
+        # Given: Subscription with 5 seats and 20% discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],  # $10 per seat
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=2000,  # 20% discount
+            duration=DiscountDuration.repeating,
+            organization=organization,
+            products=[product],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+            discount=discount,
+        )
+
+        # When: Increase to 10 seats (delta = $50, 20% discount = $10 off)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Percentage discount applied
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 1
+        entry = proration_entries[0]
+        assert entry.discount_amount is not None
+        # Base delta is $50, 20% discount is $10
+        # Since we're at the start of the period (100% time remaining),
+        # proration factor is 1.0, so full discount applies
+        assert entry.discount_amount == 1000  # $10 in cents (20% of $50)
+        # Net charge: $50 - $10 = $40
+        assert entry.amount is not None
+        assert entry.amount == 4000  # $40 in cents
+
+    async def test_seat_decrease_with_discount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Mock webhook calls to avoid serialization issues with discount
+        mocker.patch.object(
+            subscription_service, "_after_subscription_updated", new=AsyncMock()
+        )
+
+        # Given: Subscription with 10 seats and $10 fixed discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.fixed,
+            amounts={"usd": 1000},
+            duration=DiscountDuration.repeating,
+            organization=organization,
+            products=[product],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=10,
+            discount=discount,
+        )
+
+        # When: Decrease to 5 seats (credit delta = -$50)
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=5,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Fixed discount applies equally to old ($100 → $90) and new
+        # ($50 → $40) effective amounts, so it cancels out in the delta. The
+        # credit reflects the full $50 difference in base amount.
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        credit_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_decrease
+        ]
+        assert len(credit_entries) == 1
+        entry = credit_entries[0]
+        assert entry.direction == BillingEntryDirection.credit
+        assert entry.discount_amount is None
+        assert entry.discount is None
+        assert entry.amount is not None
+        assert entry.amount == 5000  # $50 in cents
+
+    async def test_seat_increase_without_discount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Subscription without discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        assert subscription.discount is None
+
+        # When: Increase seats
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=10,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: No discount in billing entry
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 1
+        entry = proration_entries[0]
+        assert entry.discount is None
+        assert entry.discount_amount is None
+
+    async def test_seat_increase_with_100_percent_discount_invoice(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Mock webhook calls to avoid serialization issues with discount
+        mocker.patch.object(
+            subscription_service, "_after_subscription_updated", new=AsyncMock()
+        )
+
+        # Given: Subscription with 1 seat and 100% discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],  # $10 per seat
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=10_000,  # 100% discount
+            duration=DiscountDuration.forever,
+            organization=organization,
+            products=[product],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=1,
+            discount=discount,
+        )
+        assert subscription.seats == 1
+
+        # When: Increase to 2 seats with invoice proration behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=2,
+                proration_behavior=SubscriptionProrationBehavior.invoice,
+            )
+        await session.flush()
+
+        # Then: Seats updated successfully, no billing entries created
+        assert updated.seats == 2
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 0
+
+    async def test_seat_increase_with_100_percent_discount_prorate(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        enqueue_job_mock: MagicMock,
+        mocker: MockerFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Mock webhook calls to avoid serialization issues with discount
+        mocker.patch.object(
+            subscription_service, "_after_subscription_updated", new=AsyncMock()
+        )
+
+        # Given: Subscription with 1 seat and 100% discount
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],  # $10 per seat
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=10_000,  # 100% discount
+            duration=DiscountDuration.forever,
+            organization=organization,
+            products=[product],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=1,
+            discount=discount,
+        )
+        assert subscription.seats == 1
+
+        # When: Increase to 2 seats with prorate behavior
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=2,
+                proration_behavior=SubscriptionProrationBehavior.prorate,
+            )
+        await session.flush()
+
+        # Then: Seats updated successfully, no billing entries created
+        assert updated.seats == 2
+        billing_entry_repo = BillingEntryRepository.from_session(session)
+        entries = await billing_entry_repo.get_pending_by_subscription(subscription.id)
+        proration_entries = [
+            e for e in entries if e.type == BillingEntryType.subscription_seats_increase
+        ]
+        assert len(proration_entries) == 0
+
+
+@pytest.mark.asyncio
+class TestEnqueueBenefitsGrantsGracePeriod:
+    async def test_grace_period_not_expired(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        product.organization.subscription_settings[
+            "benefit_revocation_grace_period"
+        ] = 7
+        await save_fixture(product.organization)
+
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now() - timedelta(days=2)
+        await save_fixture(subscription)
+
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+        enqueue_job_mock.assert_not_called()
+
+    async def test_grace_period_expired(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        product.organization.subscription_settings[
+            "benefit_revocation_grace_period"
+        ] = 7
+        await save_fixture(product.organization)
+
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now() - timedelta(days=8)
+        await save_fixture(subscription)
+
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+        enqueue_job_mock.assert_called_once_with(
+            "benefit.enqueue_benefits_grants",
+            task="revoke",
+            customer_id=customer.id,
+            product_id=product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+    async def test_grace_period_immediate_revocation(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        product.organization.subscription_settings[
+            "benefit_revocation_grace_period"
+        ] = 0
+        await save_fixture(product.organization)
+
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        subscription.status = SubscriptionStatus.past_due
+        subscription.past_due_at = utc_now() - timedelta(minutes=1)
+        await save_fixture(subscription)
+
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+        enqueue_job_mock.assert_called_once_with(
+            "benefit.enqueue_benefits_grants",
+            task="revoke",
+            customer_id=customer.id,
+            product_id=product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+    async def test_grace_period_only_applies_to_past_due_unpaid(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        product.organization.subscription_settings[
+            "benefit_revocation_grace_period"
+        ] = 7
+        await save_fixture(product.organization)
+
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        subscription.status = SubscriptionStatus.canceled
+        await save_fixture(subscription)
+
+        enqueue_job_mock = mocker.patch("polar.subscription.service.enqueue_job")
+        await subscription_service.enqueue_benefits_grants(session, subscription)
+        enqueue_job_mock.assert_called_once_with(
+            "benefit.enqueue_benefits_grants",
+            task="revoke",
+            customer_id=customer.id,
+            product_id=product.id,
+            subscription_id=subscription.id,
+            delay=None,
+        )
+
+
+@pytest.mark.asyncio
+class TestUpdateBillingPeriod:
+    async def test_basic(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        assert subscription.current_period_end is not None
+        new_period_end = subscription.current_period_end + timedelta(days=7)
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = (
+                await subscription_service.update_currrent_billing_period_end(
+                    session,
+                    ctx,
+                    subscription,
+                    new_period_end=new_period_end,
+                )
+            )
+
+        assert updated_subscription.current_period_end == new_period_end
+        assert updated_subscription.anchor_day == new_period_end.day
+
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        event = events[0]
+        assert event.user_metadata["subscription_id"] == str(subscription.id)
+        assert event.user_metadata["billing_period_end"] == new_period_end.isoformat()
+        assert event.customer_id == customer.id
+        assert event.organization_id == customer.organization_id
+
+    async def test_canceled_subscription_raises(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_canceled_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        new_period_end = utc_now() + timedelta(days=30)
+
+        with pytest.raises(AlreadyCanceledSubscription):
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.update_currrent_billing_period_end(
+                    session,
+                    ctx,
+                    subscription,
+                    new_period_end=new_period_end,
+                )
+
+
+@pytest.mark.asyncio
+class TestCancelCustomer:
+    async def test_basic(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        """Test that cancel_customer does not enqueue benefit grants for revocation.
+
+        Benefits should be revoked through benefit.revoke_customer instead,
+        which is called separately by the customer deletion flow.
+        """
+        # Create one active subscription for the customer
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        # Cancel all customer subscriptions
+        await subscription_service.cancel_customer(session, customer.id)
+
+        # Verify subscription was canceled
+        await session.refresh(subscription)
+        assert subscription.status == SubscriptionStatus.canceled
+        assert subscription.canceled_at is not None
+        assert subscription.ended_at is not None
+
+        # Verify that benefit grants were NOT enqueued
+        # The enqueue_job_mock should not have been called with "benefit.enqueue_benefits_grants"
+        # Benefits should be revoked separately through benefit.revoke_customer
+        benefit_grant_calls = [
+            call_args
+            for call_args in enqueue_job_mock.call_args_list
+            if call_args[0][0] == "benefit.enqueue_benefits_grants"
+        ]
+        assert len(benefit_grant_calls) == 0, (
+            "Expected no calls to 'benefit.enqueue_benefits_grants', "
+            f"but found {len(benefit_grant_calls)} call(s)"
+        )
+
+    async def test_past_due_subscription_is_canceled_and_voids_pending_orders(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_job_mock: MagicMock,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        """A past_due subscription is canceled on customer deletion, and its
+        pending orders are voided instead of being retried by dunning."""
+        subscription = await create_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            status=SubscriptionStatus.past_due,
+            started_at=utc_now(),
+            past_due_at=utc_now(),
+        )
+        await create_order(
+            save_fixture,
+            customer=customer,
+            product=product,
+            subscription=subscription,
+            status=OrderStatus.pending,
+            next_payment_attempt_at=utc_now(),
+        )
+
+        await subscription_service.cancel_customer(session, customer.id)
+
+        await session.refresh(subscription)
+        assert subscription.status == SubscriptionStatus.canceled
+        assert subscription.canceled_at is not None
+        assert subscription.ended_at is not None
+
+        void_calls = [
+            call_args
+            for call_args in enqueue_job_mock.call_args_list
+            if call_args[0][0] == "order.void_pending_orders_for_subscription"
+            and call_args[0][1] == subscription.id
+        ]
+        assert len(void_calls) == 1, (
+            "Expected the past_due subscription's pending orders to be voided, "
+            f"but found {len(void_calls)} void call(s)"
+        )
+
+
+@pytest.mark.asyncio
+class TestCancelForOrganization:
+    async def test_cancels_billable_without_email(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_email_mock: MagicMock,
+        enqueue_job_mock: MagicMock,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        organization.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+        await session.refresh(subscription)
+        assert subscription.status == SubscriptionStatus.canceled
+        assert subscription.canceled_at is not None
+        assert subscription.ended_at is not None
+
+        # No customer-facing email is sent for an org-driven cancellation.
+        enqueue_email_mock.assert_not_called()
+
+        # Merchant side effects still happen (pending orders are voided and the
+        # customer state is recomputed).
+        enqueue_job_mock.assert_any_call(
+            "order.void_pending_orders_for_subscription", subscription.id
+        )
+        enqueue_job_mock.assert_any_call(
+            "customer.state_changed", subscription.customer_id
+        )
+
+    async def test_skips_already_ended_subscriptions(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_email_mock: MagicMock,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        organization.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        subscription = await create_canceled_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+            revoke=True,
+        )
+        ended_at = subscription.ended_at
+
+        await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+        await session.refresh(subscription)
+        assert subscription.ended_at == ended_at
+        enqueue_email_mock.assert_not_called()
+
+    async def test_skips_org_not_in_cancellation_status(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        enqueue_email_mock: MagicMock,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        # The org was reactivated (ACTIVE) after the daily scan enqueued the
+        # job: the deferred cancellation must be a no-op.
+        organization.status = OrganizationStatus.ACTIVE
+        await save_fixture(organization)
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+
+        await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+        await session.refresh(subscription)
+        assert subscription.status == SubscriptionStatus.active
+        enqueue_email_mock.assert_not_called()
+
+    async def test_only_cancels_target_organization(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        organization_second: Organization,
+        product: Product,
+        product_organization_second: Product,
+        customer: Customer,
+    ) -> None:
+        # Both orgs are denied; only the targeted org's subscriptions are
+        # cancelled, proving the scoping is by organization id.
+        organization.status = OrganizationStatus.DENIED
+        organization_second.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        await save_fixture(organization_second)
+        other_customer = await create_customer(
+            save_fixture,
+            organization=organization_second,
+        )
+        target_subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        other_subscription = await create_active_subscription(
+            save_fixture,
+            product=product_organization_second,
+            customer=other_customer,
+        )
+
+        await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+        await session.refresh(target_subscription)
+        await session.refresh(other_subscription)
+        assert target_subscription.status == SubscriptionStatus.canceled
+        assert other_subscription.status == SubscriptionStatus.active
+
+    async def test_skips_concurrently_canceled_subscription(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        # A duplicate/concurrent run already cancelled the subscription, so
+        # _perform_cancellation raises: the batch must skip it, not abort.
+        organization.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        mocker.patch.object(
+            subscription_service,
+            "_perform_cancellation",
+            side_effect=AlreadyCanceledSubscription(subscription),
+        )
+
+        # Must not raise.
+        await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+    async def test_cancels_multiple_subscriptions(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+        customer_second: Customer,
+    ) -> None:
+        # Every billable subscription of the org is cancelled in one batch when
+        # they all fit under the batch size, not just the first one.
+        organization.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        first = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        second = await create_active_subscription(
+            save_fixture, product=product, customer=customer_second
+        )
+
+        has_more = await subscription_service.cancel_for_organization(
+            session, product.organization_id
+        )
+
+        await session.refresh(first)
+        await session.refresh(second)
+        assert first.status == SubscriptionStatus.canceled
+        assert second.status == SubscriptionStatus.canceled
+        assert has_more is False
+
+    async def test_batches_and_signals_remaining_work(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        product: Product,
+        customer: Customer,
+        customer_second: Customer,
+    ) -> None:
+        # With more billable subscriptions than the batch size, a single call
+        # cancels only a batch and reports that work remains, so the task
+        # re-enqueues itself instead of exceeding the worker time limit.
+        organization.status = OrganizationStatus.DENIED
+        await save_fixture(organization)
+        first = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        second = await create_active_subscription(
+            save_fixture, product=product, customer=customer_second
+        )
+
+        has_more = await subscription_service.cancel_for_organization(
+            session, product.organization_id, batch_size=1
+        )
+        assert has_more is True
+
+        await session.refresh(first)
+        await session.refresh(second)
+        cancelled = [
+            s for s in (first, second) if s.status == SubscriptionStatus.canceled
+        ]
+        assert len(cancelled) == 1
+
+        # The next run cancels the last subscription; it still reports remaining
+        # work because it processed a full batch, so one final confirming run
+        # follows.
+        has_more = await subscription_service.cancel_for_organization(
+            session, product.organization_id, batch_size=1
+        )
+        assert has_more is True
+
+        await session.refresh(first)
+        await session.refresh(second)
+        assert first.status == SubscriptionStatus.canceled
+        assert second.status == SubscriptionStatus.canceled
+
+        # Nothing billable remains, so the loop terminates.
+        has_more = await subscription_service.cancel_for_organization(
+            session, product.organization_id, batch_size=1
+        )
+        assert has_more is False
+
+
+@pytest.mark.asyncio
+class TestClearPendingUpdate:
+    async def test_clear_pending_product_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        product_second: Product,
+        customer: Customer,
+    ) -> None:
+        # Given: Subscription with a pending product update
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.next_period,
+            product=product_second,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        # When: Clear the pending update
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.clear_pending_update(
+                session,
+                ctx,
+                subscription,
+            )
+        await save_fixture(updated_subscription)
+
+        # Then: Pending update is cleared
+        assert updated_subscription.pending_update is None
+
+    async def test_clear_pending_update_no_pending(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        # Given: Subscription with no pending update
+        subscription = await create_active_subscription(
+            save_fixture,
+            product=product,
+            customer=customer,
+        )
+
+        # When/Then: Should raise validation error
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                await subscription_service.clear_pending_update(
+                    session,
+                    ctx,
+                    subscription,
+                )
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["type"] == "value_error"
+        assert errors[0]["loc"] == ("body", "pending_update")
+        assert "no pending update" in errors[0]["msg"]
+
+    async def test_clear_pending_seat_update(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        customer: Customer,
+        organization: Organization,
+    ) -> None:
+        # Given: Seat-based product and subscription with a pending seat update
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=5,
+        )
+        subscription_update, _ = generate_subscription_update(
+            subscription,
+            SubscriptionProrationBehavior.next_period,
+            seats=10,
+        )
+        await save_fixture(subscription_update)
+        subscription.pending_update = subscription_update
+        await save_fixture(subscription)
+
+        # When: Clear the pending update
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated_subscription = await subscription_service.clear_pending_update(
+                session,
+                ctx,
+                subscription,
+            )
+        await save_fixture(updated_subscription)
+
+        # Then: Pending update is cleared
+        assert updated_subscription.pending_update is None
+
+
+@pytest.mark.asyncio
+class TestFixedSeatComposition:
+    """A product composing a fixed price with a seat-based price bills F + S(n)."""
+
+    async def test_subscription_has_two_static_prices_and_combined_amount(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        product = await create_product_fixed_and_seat(
+            save_fixture,
+            organization=organization,
+            fixed_amount=99900,
+            price_per_seat=2000,
+        )
+        fixed_price = next(p for p in product.prices if is_fixed_price(p))
+        seat_price = next(p for p in product.prices if is_seat_price(p))
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=10,
+        )
+
+        static_prices = [
+            spp
+            for spp in subscription.subscription_product_prices
+            if is_static_price(spp.product_price)
+        ]
+        assert len(static_prices) == 2
+        assert subscription.amount == (
+            fixed_price.price_amount + seat_price.calculate_amount(10)
+        )
+
+    async def test_cycle_emits_two_static_billing_entries(
+        self,
+        session: AsyncSession,
+        enqueue_job_mock: MagicMock,
+        webhook_service_send_mock: AsyncMock,
+        save_fixture: SaveFixture,
+        organization: Organization,
+        customer: Customer,
+    ) -> None:
+        product = await create_product_fixed_and_seat(
+            save_fixture,
+            organization=organization,
+            fixed_amount=99900,
+            price_per_seat=2000,
+        )
+        fixed_price = next(p for p in product.prices if is_fixed_price(p))
+        seat_price = next(p for p in product.prices if is_seat_price(p))
+
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=10,
+            scheduler_locked_at=utc_now(),
+        )
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            await subscription_service.cycle(session, ctx, subscription)
+
+        billing_entry_repository = BillingEntryRepository.from_session(session)
+        billing_entries = await billing_entry_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(billing_entries) == 2
+        assert all(
+            entry.direction == BillingEntryDirection.debit for entry in billing_entries
+        )
+
+        by_price = {entry.product_price_id: entry for entry in billing_entries}
+        assert by_price[fixed_price.id].amount == fixed_price.price_amount
+        assert by_price[seat_price.id].amount == seat_price.calculate_amount(10)
+        # The two static entries together reconstruct the combined amount F + S(n).
+        assert subscription.amount == (
+            fixed_price.price_amount + seat_price.calculate_amount(10)
+        )

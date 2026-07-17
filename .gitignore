@@ -1,0 +1,131 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+.venv/
+.env/
+__pycache__/
+*.pyc
+*.pyo
+.Python
+
+# Testing
+coverage/
+.coverage
+htmlcov/
+.tox/
+.nox/
+.pytest_cache/
+playwright-report/
+test-results/
+*.egg-info/
+
+# Build outputs
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+
+# Environment files
+.env
+.env.local
+.env.development
+.env.development.local
+.env.test
+.env.test.local
+.env.production.local
+.env.*.local
+.secrets.env
+.dev.env
+
+# Vercel
+.vercel
+
+# Docker
+docker-compose.override.yml
+*.dockerfile
+*.docker-compose.yml
+
+# Misc
+.DS_Store
+*.pem
+*.key
+*.crt
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+.sentryclirc
+
+# Sentry
+.env.sentry-build-plugin
+
+# Turbo
+.turbo
+
+# Database
+*.db
+*.sqlite
+
+# MinIO
+.minio/
+
+# Webpack
+.cache/
+.parcel-cache/
+
+# OpenAPI
+src/openapi.json
+
+# Search index
+**/*/searchIndex.json
+**/*/searchMetadata.json
+
+# Acceptable Use Policy generated file
+src/app/(main)/onboarding/validate-description/acceptable-use-policy.mdx
+
+# Snapshots
+dev/snap-runs/
+
+# Compass
+.snapshots/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.AppleDouble
+.LSOverride
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Generated files
+*.generated.ts
+*.generated.js
+
+# Email build
+server/emails/bin/
+
+# Local development
+dev/compass-archive
+dev/compass-run
+dev/compass-setup
+dev/create-test-db
+dev/create-worktree
